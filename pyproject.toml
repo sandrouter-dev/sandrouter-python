@@ -1,0 +1,34 @@
+# Packaging for the public repo sandrouter-dev/sandrouter-python (D-62).
+# export.sh copies this file to that repo's root, next to sandrouter/ and README.md.
+# The version lives in one place: sandrouter/__init__.py (__version__).
+[build-system]
+requires = ["hatchling==1.27.0"]  # MIT
+build-backend = "hatchling.build"
+
+[project]
+name = "sandrouter"
+dynamic = ["version"]
+description = "Sandrouter SDK: one API key for sandboxes from every provider"
+readme = "README.md"
+requires-python = ">=3.8"
+# Apache-2.0, decided by Orin 2026-12-21 (#general 89389 thread). PEP 639 (hatchling >= 1.27).
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+dependencies = []  # stdlib only
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Typing :: Typed",
+]
+
+[project.urls]
+Homepage = "https://sandrouter.dev"
+Documentation = "https://sandrouter.dev/docs"
+
+[tool.hatch.version]
+path = "sandrouter/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["sandrouter"]
+
+[tool.hatch.build.targets.sdist]
+include = ["sandrouter/*.py", "sandrouter/py.typed", "README.md", "pyproject.toml", "LICENSE", "NOTICE"]
