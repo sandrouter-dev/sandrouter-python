@@ -14,7 +14,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from typing import IO, Any, Dict, Iterator, List, Optional, Set, Tuple, TypedDict, Union, cast
+from typing import IO, Any, Callable, Dict, Generator, Iterator, List, Optional, Sequence, Set, Tuple, TypedDict, Union, cast
 
 DEFAULT_BASE_URL = "https://api.sandrouter.dev"
 # Added to an exec's own timeout_sec to cover the round trip and the 503
@@ -193,15 +193,47 @@ class _Pool:
         self.local.conn = None
 
 
-def _ndjson_events(resp: Any) -> Iterator[Dict[str, Any]]:
+def _ndjson_events(resp: Any) -> Generator[Dict[str, Any], None, None]:
     """The events of an open NDJSON response (opened first, so HTTP errors
     raise at the call, before iteration); closing the generator closes it."""
-    def events() -> Iterator[Dict[str, Any]]:
+    def events() -> Generator[Dict[str, Any], None, None]:
         with resp:
             for line in resp:
                 line = line.strip()
                 if line:
                     yield json.loads(line)
+    return events()
+
+
+FOLLOW_RECONNECTS = 3
+
+
+def _follow_events(resp: Any, offset: int, reopen: Callable[[int], Any]) -> Iterator[Dict[str, Any]]:
+    """The events of a follow stream. If it ends or breaks before the exit event,
+    it is reopened from the last offset, at most FOLLOW_RECONNECTS times in a row
+    without a new event; then a clean end just ends, and a broken one raises."""
+    def events() -> Iterator[Dict[str, Any]]:
+        nonlocal resp, offset
+        tries = 0
+        while True:
+            it = _ndjson_events(resp)
+            try:
+                for ev in it:
+                    tries = 0
+                    offset = ev.get("offset", offset)
+                    yield ev
+                    if "exit" in ev:
+                        return
+            except (OSError, ValueError, http.client.HTTPException):
+                if tries >= FOLLOW_RECONNECTS:
+                    raise
+            finally:
+                it.close()
+            if tries >= FOLLOW_RECONNECTS:
+                return
+            tries += 1
+            time.sleep(0.2 * tries)
+            resp = reopen(offset)
     return events()
 
 
@@ -374,6 +406,17 @@ class ExecResult:
 
     def __repr__(self) -> str:
         return "ExecResult(exit_code=%d, stdout=%r, stderr=%r)" % (self.exit_code, self.stdout[:80], self.stderr[:80])
+
+
+class Process(Dict[str, Any]):
+    """start_process's result: the server's JSON as a dict ({"pid", "running", ...}),
+    with the pid also as an attribute (p.pid == p["pid"]), as other sandbox SDKs
+    return it. Harnesses written for those (Sycamore's suite: getattr(proc, "pid"))
+    then work unchanged."""
+
+    @property
+    def pid(self) -> str:
+        return self["pid"]
 
 
 class RunResult:
@@ -578,6 +621,7 @@ class Client:
         pausable: bool = False,
         internet: bool = False,
         strict: bool = False,
+        learn: Optional[Dict[str, Any]] = None,
     ) -> "Sandbox":
         """Creates a sandbox; by default waits until it is ready.
 
@@ -611,14 +655,19 @@ class Client:
             for the latest version or "<name>@<version>". The repo is at /tpl/<name>;
             `git clone --shared /tpl/<name> ~/<name>` gives a private worktree.
             Sandrouter sandboxes only; exclusive with image.
-        disk_mib: size of /home/user. Default 1024; larger sizes only for accounts
-            where they are enabled (403 otherwise).
-            Above 1024 the sandbox gets a dedicated disk, billed from 2026-12-17
-            at $0.0002 per GiB-hour for the whole disk (12 GiB: $0.0024/h).
-        runtime: Sandrouter sandboxes only; the isolation runtime. None or "gvisor"
-            (default; warm pool, fastest start), or another runtime where the server
-            enables it (400 "not available here" otherwise). Non-default runtimes
-            are never served from the warm pool.
+        disk_mib: size of /home/user. Default 1024; up to 4096 on every account
+            (free credit included), more only for accounts where it is enabled
+            (403 otherwise).
+            Setting disk_mib (1024 or more) gives a dedicated disk; without it
+            /home may be shared (homeDisk says which). 1024 is free; above it
+            the whole disk is billed from 2026-12-17 at $0.0002 per GiB-hour
+            (12 GiB: $0.0024/h).
+        runtime: Sandrouter sandboxes only; the isolation runtime. "qsvm" is our
+            own microVM runtime (own virtual machine and kernel; default image or
+            a template; secrets give 400; no network unless the template has a
+            qsvmRoot such as "docker", a network is accepted but has no effect).
+            "gvisor" supports every option. None is gvisor for now. Other
+            values: 400 "not available here".
         secrets: credentials the sandbox can use but never read, each
             sandrouter.Secret dicts: {"name": ENV_VAR, "value": ..., "hosts": [...],
             "header": optional}.
@@ -634,10 +683,18 @@ class Client:
             sandboxes where the server enables it (400 otherwise); not from the
             warm pool, so creates are slower; not with network, secrets, runtime
             or a disk_mib above the default.
+        learn: learned-layer scope (preview; stored and returned, nothing is built
+            yet): {"key": "github.com/acme/api"} (up to 128 bytes), plus
+            "trusted": True when the code is the scope's reviewed default branch,
+            or {"off": True} to keep this sandbox out of learning. Use one key per
+            repo when you run code from many tenants. "trusted" is your own claim:
+            any API key of your account can set it on any key, so never give CI
+            for fork pull requests an API key of this account; run that CI under
+            a separate account.
         """
         body: Dict[str, Any] = {"provider": provider, "wait": wait}
         for k, v in (("template", template), ("image", image), ("ttlSec", ttl_sec), ("cpuMilli", cpu_milli), ("memoryMiB", memory_mib), ("diskMiB", disk_mib),
-                     ("env", env), ("labels", labels), ("waitSec", wait_sec), ("runtime", runtime)):
+                     ("env", env), ("labels", labels), ("waitSec", wait_sec), ("runtime", runtime), ("learn", learn)):
             if v is not None:
                 body[k] = v
         if internet and (network is not None or secrets or strict):
@@ -791,6 +848,13 @@ class Client:
         """Your templates."""
         return self._json("GET", "/v1/templates")["templates"]
 
+    def delete_template(self, name: str) -> None:
+        """Deletes one of your templates: every version, its microVM disks and
+        its stored repository token. Sandboxes already running from it keep
+        running. SandrouterError (not found) if there is no such template;
+        409 while a build of it runs."""
+        self._request("DELETE", "/v1/templates/" + _q(name))
+
     def delete_template_token(self, name: str) -> None:
         """Deletes the repository token stored for a private-repo template.
         Builds of it then fail until create_template is called with a new
@@ -801,18 +865,25 @@ class Client:
         """A template: versions, latest version, path in the sandbox, last build."""
         return self._json("GET", "/v1/templates/" + _q(name))
 
-    def fork_many(self, id: str, count: int, ttl_sec: Optional[int] = None, path: Optional[str] = None) -> "ForkManyResult":
+    def fork_many(self, id: str, count: int, ttl_sec: Optional[int] = None, path: Optional[str] = None,
+                  wait_sec: Optional[int] = None) -> "ForkManyResult":
         """Makes count copies of sandbox id in one call (fan-out): the source directory is
         read once and streamed to every copy, much faster than count fork() calls. Each
         copy counts toward your live-sandbox limit and is billed like any sandbox; one
         fan-out per account runs at a time (429 otherwise). Returns when at least one copy
         is ready: check .failed. count is 2..MAX_FORK_COUNT (100). No Idempotency-Key is
-        possible, so a dropped connection is not retried (it may have made copies: list them)."""
+        possible, so a dropped connection is not retried (it may have made copies: list them).
+        wait_sec (0..600, default 60 server-side) bounds how long each copy may take to
+        become ready: raise it for a count that can need new capacity."""
         if type(count) is not int or not 2 <= count <= MAX_FORK_COUNT:  # bool and float are refused too
             raise ValueError("fork_many: count must be an int 2..%d (use fork for one copy)" % MAX_FORK_COUNT)
         body = _fork_body(ttl_sec, path)
         body["count"] = count
-        r = self._json("POST", "/v1/sandboxes/%s/fork" % _q(id), body)
+        timeout = None
+        if wait_sec is not None:
+            body["waitSec"] = wait_sec
+            timeout = max(self._timeout, wait_sec + 120.0)
+        r = self._json("POST", "/v1/sandboxes/%s/fork" % _q(id), body, timeout=timeout)
         return ForkManyResult([Sandbox(self, i) for i in r["sandboxes"]], int(r["failed"]), list(r.get("errors") or []))
 
     def sandbox(self, id: str) -> "Sandbox":
@@ -878,20 +949,26 @@ class Client:
     def _exec_stream_open(self, id: str, cmd: List[str], **kw: Any) -> Any:
         body: Dict[str, Any] = {"cmd": list(cmd)}
         body.update({_camel(k): v for k, v in kw.items() if v is not None})
-        # The server sends nothing while the command is silent (no heartbeat),
-        # so a quiet stretch longer than Client(timeout=300) must not cut it.
+        # The server sends an empty line every 15 s while the command is silent,
+        # but keep the long read timeout: older sandbox agents send nothing.
         return self._open("POST", "/v1/sandboxes/%s/exec?stream=1" % _q(id), json.dumps(body).encode(),
                           "application/json", timeout=self._exec_timeout(kw.get("timeout_sec")))
 
     def start_process(self, id: str, cmd: List[str], env: Optional[Dict[str, str]] = None,
-                      cwd: Optional[str] = None, stdin: bool = False) -> Dict[str, Any]:
-        """Starts a background process (no timeout). Returns {"pid", "running", ...}."""
+                      cwd: Optional[str] = None, stdin: bool = True) -> "Process":
+        """Starts a background process (no timeout). Returns {"pid", "running", ...}
+        as a Process (a dict that also has .pid).
+
+        stdin: keep the process's stdin open for write_stdin (default, as other
+            sandbox SDKs do, so start_process + write_stdin works without a flag).
+            stdin=False gives the process an empty stdin (EOF at once): use it for
+            commands that would otherwise wait for input."""
         body: Dict[str, Any] = {"cmd": list(cmd), "stdin": stdin}
         if env is not None:
             body["env"] = env
         if cwd is not None:
             body["cwd"] = cwd
-        return self._json("POST", "/v1/sandboxes/%s/processes" % _q(id), body)
+        return Process(self._json("POST", "/v1/sandboxes/%s/processes" % _q(id), body))
 
     def list_processes(self, id: str) -> List[Dict[str, Any]]:
         return self._json("GET", "/v1/sandboxes/%s/processes" % _q(id))["processes"]
@@ -901,8 +978,12 @@ class Client:
 
     def process_output(self, id: str, pid: str, offset: int = 0, follow: bool = False) -> Iterator[Dict[str, Any]]:
         """Yields output events from byte offset; follow=True waits until the process exits.
-        Resume after a disconnect with the last event's "offset"."""
-        return _ndjson_events(self._process_output_open(id, pid, offset, follow))
+        With follow=True, a stream that drops before the exit event is reopened from
+        the last event's "offset" (up to 3 times in a row without a new event)."""
+        resp = self._process_output_open(id, pid, offset, follow)
+        if not follow:
+            return _ndjson_events(resp)
+        return _follow_events(resp, offset, lambda off: self._process_output_open(id, pid, off, True))
 
     def _process_output_open(self, id: str, pid: str, offset: int = 0, follow: bool = False) -> Any:
         q = "offset=%d%s" % (offset, "&follow=1" if follow else "")
@@ -954,21 +1035,38 @@ class Client:
         raise AssertionError("unreachable")
 
     def fork(self, id: str, ttl_sec: Optional[int] = None, idempotency_key: Optional[str] = None,
-             path: Optional[str] = None) -> "Sandbox":
+             path: Optional[str] = None, wait_sec: Optional[int] = None) -> "Sandbox":
         """Copies sandbox id into a new sandbox (same image, size and network; the work
         directory copied, or path: absolute like /home/user/repo, or relative to
         /home/user). The copy counts toward your live-sandbox limit and is billed like
         any sandbox. Retries are safe: each call sends an
-        Idempotency-Key, so a retried fork returns the first copy."""
+        Idempotency-Key, so a retried fork returns the first copy.
+
+        wait_sec (0..600, default 60 server-side) bounds how long the copy may take to
+        become ready; with it set, the call waits at least wait_sec + 120 s."""
         body = _fork_body(ttl_sec, path)
+        timeout = None
+        if wait_sec is not None:
+            body["waitSec"] = wait_sec
+            timeout = max(self._timeout, wait_sec + 120.0)
         key = idempotency_key or uuid.uuid4().hex
         raw = self._request("POST", "/v1/sandboxes/%s/fork" % _q(id), json.dumps(body).encode(),
-                            "application/json", {"Idempotency-Key": key})
+                            "application/json", {"Idempotency-Key": key}, timeout=timeout)
         return Sandbox(self, json.loads(raw))
 
-    def save_volume(self, id: str, name: str) -> Dict[str, Any]:
-        """Saves the sandbox's /home/user as volume name (replaces an older one)."""
-        return self._json("POST", "/v1/sandboxes/%s/volumes/%s" % (_q(id), _q(name)))
+    def save_volume(self, id: str, name: str, exclude: Optional[Sequence[str]] = None) -> Dict[str, Any]:
+        """Saves the sandbox's /home/user as volume name (replaces an older one).
+
+        exclude: globs to leave out. One with no "/" matches a base name at
+        any depth ("node_modules", "*.log"); one with a "/" matches the path
+        under /home/user (".cache/pip"). Excluded directories are skipped whole.
+        """
+        path = "/v1/sandboxes/%s/volumes/%s" % (_q(id), _q(name))
+        if isinstance(exclude, str):
+            exclude = [exclude]  # a bare string would iterate per character
+        if exclude:
+            path += "?" + urllib.parse.urlencode([("exclude", e) for e in exclude])
+        return self._json("POST", path)
 
     def restore_volume(self, id: str, name: str) -> None:
         """Unpacks volume name into /home/user (same-named files are overwritten)."""
@@ -1465,6 +1563,24 @@ class Client:
         path = "/v1/billing" if month is None else "/v1/billing?month=" + _q(month)
         return self._json("GET", path)
 
+    def account(self) -> Dict[str, Any]:
+        """The account this key belongs to: {"id": "usr_..."}.
+        Needs the account's main key (a scoped key gets 403)."""
+        return self._json("GET", "/v1/account")
+
+    def delete_account(self, confirm: str, forfeit_credit: bool = False) -> None:
+        """Deletes the account for good. This cannot be undone. It destroys every
+        sandbox, hosted app and volume, revokes every key (this client's too)
+        and erases the account's personal data. `confirm` must be the account id
+        (see account()); a missing or wrong id gets 400. Unused bought credit
+        gets 409 unless forfeit_credit is True; free credit is forfeited.
+        The owner of a team that still has other members gets 409.
+        Needs the account's main key; a scoped key gets 403."""
+        body: Dict[str, Any] = {"confirm": confirm}
+        if forfeit_credit:
+            body["forfeit_credit"] = True
+        self._json("DELETE", "/v1/account", body)
+
     # transport
 
     def _json(self, method: str, path: str, body: Any = None, timeout: Optional[float] = None) -> Any:
@@ -1478,7 +1594,7 @@ class Client:
         if self._pool is None:
             with self._open(method, path, data, ctype, extra, timeout) as resp:
                 return resp.read()
-        headers = {"User-Agent": "sandrouter-python/0.1.0", "Authorization": "Bearer " + self._key}
+        headers = {"User-Agent": "sandrouter-python/0.1.1", "Authorization": "Bearer " + self._key}
         headers.update(extra or {})
         if ctype:
             headers["Content-Type"] = ctype
@@ -1511,7 +1627,7 @@ class Client:
     def _open(self, method: str, path: str, data: Optional[bytes] = None, ctype: Optional[str] = None,
               extra: Optional[Dict[str, str]] = None, timeout: Optional[float] = None) -> Any:
         """The live response (caller closes it); same retries and errors as _request."""
-        headers = {"User-Agent": "sandrouter-python/0.1.0"}
+        headers = {"User-Agent": "sandrouter-python/0.1.1"}
         headers.update(extra or {})
         # Safe to repeat after a dropped connection: reads, and creates with a key.
         retry_network = method == "GET" or "Idempotency-Key" in headers
@@ -1684,7 +1800,7 @@ class Kernel:
         u = urllib.parse.urlsplit(c._base)
         path = "%s/v1/sandboxes/%s/processes/%s/stdin" % (u.path, _q(self._sbx.id), _q(self.pid))
         headers = {"Authorization": "Bearer " + c._key, "Content-Type": "application/octet-stream",
-                   "User-Agent": "sandrouter-python/0.1.0"}
+                   "User-Agent": "sandrouter-python/0.1.1"}
         for attempt in range(3):
             try:
                 if self._conn is None:
@@ -1768,6 +1884,19 @@ class Sandbox:
         self.id: str = info["id"]
         self.provider: str = info.get("provider", "")
 
+    @property
+    def warm(self) -> Optional[bool]:
+        """Quicksand creates only: True if claimed from a warm pool, False if
+        created cold; None if not reported (other providers, get_sandbox)."""
+        w = self.info.get("warm")
+        return w if isinstance(w, bool) else None
+
+    @property
+    def home_disk(self) -> Optional[str]:
+        """Whether /home/user is its own disk: "dedicated" or "shared"; None
+        if not reported."""
+        return self.info.get("homeDisk") or None
+
     def exec(self, cmd: List[str], **kw: Any) -> ExecResult:
         """Runs a program with arguments: exec(["python3", "-c", "print(1)"])."""
         return self._c.exec(self.id, cmd, **kw)
@@ -1800,7 +1929,7 @@ class Sandbox:
         """Runs a command and yields output events as they arrive (then {"exit": n})."""
         return self._c.exec_stream(self.id, cmd, **kw)
 
-    def start_process(self, cmd: List[str], **kw: Any) -> Dict[str, Any]:
+    def start_process(self, cmd: List[str], **kw: Any) -> "Process":
         return self._c.start_process(self.id, cmd, **kw)
 
     def list_processes(self) -> List[Dict[str, Any]]:
@@ -1830,16 +1959,17 @@ class Sandbox:
         return self._c.port_request(self.id, port, path, method, data, headers)
 
     def fork(self, ttl_sec: Optional[int] = None, idempotency_key: Optional[str] = None,
-             path: Optional[str] = None) -> "Sandbox":
+             path: Optional[str] = None, wait_sec: Optional[int] = None) -> "Sandbox":
         """Copies this sandbox into a new one (see Client.fork)."""
-        return self._c.fork(self.id, ttl_sec, idempotency_key, path)
+        return self._c.fork(self.id, ttl_sec, idempotency_key, path, wait_sec)
 
-    def fork_many(self, count: int, ttl_sec: Optional[int] = None, path: Optional[str] = None) -> "ForkManyResult":
+    def fork_many(self, count: int, ttl_sec: Optional[int] = None, path: Optional[str] = None,
+                  wait_sec: Optional[int] = None) -> "ForkManyResult":
         """Makes count copies of this sandbox in one call (see Client.fork_many)."""
-        return self._c.fork_many(self.id, count, ttl_sec, path)
+        return self._c.fork_many(self.id, count, ttl_sec, path, wait_sec)
 
-    def save_volume(self, name: str) -> Dict[str, Any]:
-        return self._c.save_volume(self.id, name)
+    def save_volume(self, name: str, exclude: Optional[Sequence[str]] = None) -> Dict[str, Any]:
+        return self._c.save_volume(self.id, name, exclude)
 
     def restore_volume(self, name: str) -> None:
         self._c.restore_volume(self.id, name)

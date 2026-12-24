@@ -65,6 +65,7 @@ class Fake:
         self.last_create = None
         self.last_list_query = None
         self.labels: dict = {}
+        self.account_deletes: list = []
         self.lock = threading.Lock()
 
 
@@ -115,6 +116,14 @@ def handler(fake):
                     return self._send(429, raw=b"<!doctype html><title>429 Too Many Requests</title>")
             if self.headers.get("Authorization") != "Bearer " + KEY:
                 return self._send(401, {"error": "invalid API key"})
+            if u.path == "/v1/account":
+                if self.command == "GET":
+                    return self._send(200, {"id": "u_123"})
+                body = json.loads(self._body() or b"{}")
+                fake.account_deletes.append((self.headers.get("Content-Type"), body))
+                if body.get("confirm") != "u_123":
+                    return self._send(400, {"error": "confirm_mismatch"})
+                return self._send(204)
             with fake.lock:
                 if fake.cap429 > 0:
                     fake.cap429 -= 1
@@ -163,6 +172,9 @@ def handler(fake):
                 fake.tpl_build += 1
                 return self._send(202, {"name": r["name"], "source": r["source"], "state": "building",
                                         "startedAt": "2026-12-08T00:00:%02dZ" % fake.tpl_build})
+            if u.path == "/v1/templates/demo" and self.command == "DELETE":
+                fake.tpl_deleted = True
+                return self._send(204)
             if u.path == "/v1/templates/demo/token" and self.command == "DELETE":
                 fake.tpl_token_deleted = True
                 return self._send(204)
@@ -243,7 +255,7 @@ def handler(fake):
                                             "errors": ["some copies could not be created or copied; they were deleted and are not billed"]})
                 return self._send(201, {"id": "sr_fork", "provider": "quicksand", "state": "ready"})
             if "/volumes" in u.path:
-                fake.proc_calls.append("%s %s" % (self.command, u.path))
+                fake.proc_calls.append("%s %s%s" % (self.command, u.path, "?" + u.query if u.query else ""))
                 segs = u.path.split("/")
                 if segs[2] == "sandboxes" and unquote(segs[3]) not in fake.boxes:
                     return self._send(404, {"error": "sandbox not found"})
@@ -539,6 +551,8 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(self.fake.tpl_last_post["source"]["token"], "github_pat_x")
         self.sr.delete_template_token("demo")
         self.assertTrue(self.fake.tpl_token_deleted)
+        self.sr.delete_template("demo")
+        self.assertTrue(getattr(self.fake, "tpl_deleted", False))
         self.fake.tpl_fail = True
         with self.assertRaises(SandrouterError) as cm:
             self.sr.create_template("demo", "https://github.com/a/b", poll_sec=0.01)
@@ -569,6 +583,20 @@ class ClientTest(unittest.TestCase):
         self.assertEqual((b["month"], b["plan"]), ("2026-12", None))
         self.assertTrue(b["auth"].startswith("Bearer "))
         self.assertEqual(self.sr.billing("2026-11")["month"], "2026-11")
+
+    def test_account_and_delete_account(self):
+        a = self.sr.account()
+        self.assertEqual(a, {"id": "u_123"})
+        with self.assertRaises(SandrouterError) as cm:
+            self.sr.delete_account("u_wrong")
+        self.assertEqual((cm.exception.status, cm.exception.message), (400, "confirm_mismatch"))
+        self.assertIsNone(self.sr.delete_account(a["id"]))
+        self.sr.delete_account(a["id"], forfeit_credit=True)
+        self.assertEqual(self.fake.account_deletes, [
+            ("application/json", {"confirm": "u_wrong"}),
+            ("application/json", {"confirm": "u_123"}),
+            ("application/json", {"confirm": "u_123", "forfeit_credit": True}),
+        ])
 
     def test_retries_503(self):
         self.fake.fail503 = 2
@@ -629,6 +657,15 @@ class ClientTest(unittest.TestCase):
         self.sr.create().delete()
         self.assertNotIn("secrets", self.fake.last_create)
 
+    def test_warm_and_home_disk(self):
+        s = sandrouter.Sandbox(self.sr, {"id": "a", "provider": "quicksand", "warm": True, "homeDisk": "dedicated"})
+        self.assertIs(s.warm, True)
+        self.assertEqual(s.home_disk, "dedicated")
+        self.assertIs(sandrouter.Sandbox(self.sr, {"id": "b", "warm": False}).warm, False)
+        bare = sandrouter.Sandbox(self.sr, {"id": "c", "provider": "e2b"})  # not reported
+        self.assertIsNone(bare.warm)
+        self.assertIsNone(bare.home_disk)
+
     def test_internet(self):
         self.sr.create(internet=True)
         self.assertEqual(self.fake.last_create["network"], {"internet": True})
@@ -666,6 +703,13 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(self.fake.last_stream, {"cmd": ["echo", "hi"], "timeoutSec": 5})
         p = sbx.start_process(["sleep", "60"], stdin=True)
         self.assertEqual((p["pid"], p["stdinOpen"]), ("p1", True))
+        # Also .pid, as other SDKs return it (Sycamore's suite: getattr(proc, "pid", proc)).
+        self.assertEqual(getattr(p, "pid", p), "p1")
+        self.assertIsInstance(p, dict)
+        # stdin is open by default (Sycamore's w06 calls start_process(cmd) then
+        # write_stdin); stdin=False still closes it.
+        self.assertTrue(sbx.start_process(["cat"])["stdinOpen"])
+        self.assertFalse(sbx.start_process(["cat"], stdin=False)["stdinOpen"])
         self.assertEqual([x["pid"] for x in sbx.list_processes()], ["p1"])
         self.assertEqual(sbx.get_process("p1"), {"pid": "p1", "running": False, "exitCode": 0})
         self.assertIn("GET /v1/sandboxes/%s/processes/p1" % sbx.id, self.fake.proc_calls)
@@ -957,11 +1001,14 @@ class ClientTest(unittest.TestCase):
     def test_volumes(self):
         sbx = self.sr.create()
         self.assertEqual(sbx.save_volume("work")["path"], "/home/user")
+        sbx.save_volume("work", exclude=["node_modules", ".cache/pip"])
+        sbx.save_volume("work", exclude="node_modules")
+        self.assertTrue(self.fake.proc_calls[-1].endswith("/volumes/work?exclude=node_modules"), self.fake.proc_calls[-1])
         sbx.restore_volume("work")
         self.assertEqual([v["name"] for v in self.sr.list_volumes()], ["work"])
         self.sr.delete_volume("work")
         calls = " | ".join(self.fake.proc_calls)
-        for want in ["POST /v1/sandboxes/%s/volumes/work" % sbx.id, "/volumes/work/restore", "GET /v1/volumes", "DELETE /v1/volumes/work"]:
+        for want in ["POST /v1/sandboxes/%s/volumes/work" % sbx.id, "/volumes/work?exclude=node_modules&exclude=.cache%2Fpip", "/volumes/work/restore", "GET /v1/volumes", "DELETE /v1/volumes/work"]:
             self.assertIn(want, calls)
 
     def test_fork(self):
@@ -990,6 +1037,29 @@ class ClientTest(unittest.TestCase):
         for bad in (0, 1, 101, 2.0, True):
             with self.assertRaises(ValueError):
                 self.sr.fork_many(sbx.id, bad)  # type: ignore[arg-type]
+
+    def test_fork_wait_sec(self):
+        # wait_sec goes to the server as waitSec, and the call's socket timeout
+        # covers it (wait_sec + 120 s) so a slow copy is not dropped client-side.
+        sbx = self.sr.create()
+        seen = []
+        orig = self.sr._request
+
+        def rec(*a, **kw):
+            if a[1].endswith("/fork"):
+                seen.append(kw.get("timeout"))
+            return orig(*a, **kw)
+        self.sr._request = rec  # type: ignore[method-assign]
+        try:
+            sbx.fork(wait_sec=300)
+            self.assertEqual(self.fake.last_fork, {"waitSec": 300})
+            sbx.fork_many(2, wait_sec=300)
+            self.assertEqual(self.fake.last_fork, {"waitSec": 300, "count": 2})
+            sbx.fork()
+            self.assertEqual(self.fake.last_fork, {})
+        finally:
+            del self.sr._request
+        self.assertEqual(seen, [max(self.sr._timeout, 420.0), max(self.sr._timeout, 420.0), None])
 
     def test_run_code(self):
         r = self.sr.run_code("console.log(2+2)")

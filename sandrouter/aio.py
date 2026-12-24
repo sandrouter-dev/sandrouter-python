@@ -33,14 +33,15 @@ asyncio.run() calls), but not from two loops at the same time.
 
 import asyncio
 import functools
+import http.client
 import json
 import socket
 import threading
 from concurrent.futures import Executor, ThreadPoolExecutor
-from typing import Any, AsyncIterator, Awaitable, Callable, Coroutine, Dict, Generator, List, Optional, Tuple, TypeVar, Union
+from typing import Any, AsyncGenerator, AsyncIterator, Awaitable, Callable, Coroutine, Dict, Generator, List, Optional, Sequence, Tuple, TypeVar, Union
 
 from . import client as _client
-from .client import DEFAULT_BASE_URL, BatchResult, Client, ExecResult, ForkManyResult, Kernel, KernelResult, RunResult, Sandbox, SandrouterError, Secret
+from .client import DEFAULT_BASE_URL, BatchResult, Client, ExecResult, ForkManyResult, Kernel, KernelResult, Process, RunResult, Sandbox, SandrouterError, Secret
 
 T = TypeVar("T")
 _DONE = object()
@@ -235,6 +236,7 @@ class AsyncClient:
         pausable: bool = False,
         internet: bool = False,
         strict: bool = False,
+        learn: Optional[Dict[str, Any]] = None,
     ) -> "_AwaitableContext[AsyncSandbox]":
         """Creates a sandbox (arguments as Client.create).
 
@@ -246,7 +248,7 @@ class AsyncClient:
             memory_mib=memory_mib, env=env, labels=labels, wait=wait, wait_sec=wait_sec,
             network=network, idempotency_key=idempotency_key, template=template,
             disk_mib=disk_mib, runtime=runtime, secrets=secrets, pausable=pausable, internet=internet,
-            strict=strict))
+            strict=strict, learn=learn))
 
     def sandbox(self, id: str) -> "AsyncSandbox":
         """A handle for an existing sandbox (no request is made)."""
@@ -329,6 +331,9 @@ class AsyncClient:
     async def get_template(self, name: str) -> Dict[str, Any]:
         return await self._call(self.sync.get_template, name)
 
+    async def delete_template(self, name: str) -> None:
+        return await self._call(self.sync.delete_template, name)
+
     async def delete_template_token(self, name: str) -> None:
         return await self._call(self.sync.delete_template_token, name)
 
@@ -339,7 +344,13 @@ class AsyncClient:
     async def billing(self, month: Optional[str] = None) -> Dict[str, Any]:
         return await self._call(self.sync.billing, month)
 
-    async def _iterate(self, open_: Callable[[], Any]) -> AsyncIterator[Dict[str, Any]]:
+    async def account(self) -> Dict[str, Any]:
+        return await self._call(self.sync.account)
+
+    async def delete_account(self, confirm: str, forfeit_credit: bool = False) -> None:
+        return await self._call(self.sync.delete_account, confirm, forfeit_credit)
+
+    async def _iterate(self, open_: Callable[[], Any]) -> AsyncGenerator[Dict[str, Any], None]:
         # Each stream opens and reads its HTTP response on its own thread, so a
         # long follow-stream never holds a worker of the shared pool. On break,
         # cancel or error the socket is shut down from here, which unblocks a
@@ -428,6 +439,16 @@ class AsyncSandbox:
         self.id: str = sandbox.id
         self.provider: str = sandbox.provider
 
+    @property
+    def warm(self) -> Optional[bool]:
+        """See Sandbox.warm."""
+        return self.sync.warm
+
+    @property
+    def home_disk(self) -> Optional[str]:
+        """See Sandbox.home_disk."""
+        return self.sync.home_disk
+
     def _call(self, fn: Callable[..., T], *args: Any, **kw: Any) -> Awaitable[T]:
         return self._ac._call(fn, *args, **kw)
 
@@ -494,11 +515,12 @@ class AsyncSandbox:
         return await self._call(self.sync.wait_state, state, timeout_sec)
 
     def fork(self, ttl_sec: Optional[int] = None, idempotency_key: Optional[str] = None,
-             path: Optional[str] = None) -> "_AwaitableContext[AsyncSandbox]":
+             path: Optional[str] = None, wait_sec: Optional[int] = None) -> "_AwaitableContext[AsyncSandbox]":
         """Copies this sandbox (see Client.fork); await it, or `async with` to delete the copy on exit."""
-        return _AwaitableContext(self._ac._create_like(self.sync.fork, ttl_sec, idempotency_key, path))
+        return _AwaitableContext(self._ac._create_like(self.sync.fork, ttl_sec, idempotency_key, path, wait_sec))
 
-    async def fork_many(self, count: int, ttl_sec: Optional[int] = None, path: Optional[str] = None) -> "AsyncForkManyResult":
+    async def fork_many(self, count: int, ttl_sec: Optional[int] = None, path: Optional[str] = None,
+                        wait_sec: Optional[int] = None) -> "AsyncForkManyResult":
         """Makes count copies of this sandbox in one call (see Client.fork_many). If the
         caller is cancelled meanwhile, the copies are deleted once the call returns."""
         def dispose(r: ForkManyResult) -> None:
@@ -507,7 +529,7 @@ class AsyncSandbox:
                     s.delete()
                 except Exception:
                     pass
-        r = await self._ac._made(functools.partial(self.sync.fork_many, count, ttl_sec, path), dispose)
+        r = await self._ac._made(functools.partial(self.sync.fork_many, count, ttl_sec, path, wait_sec), dispose)
         return AsyncForkManyResult([AsyncSandbox(self._ac, s) for s in r.sandboxes], r.failed, r.errors)
 
     async def open_preview(self, port: int) -> Dict[str, Any]:
@@ -534,8 +556,8 @@ class AsyncSandbox:
         """Turns this sandbox into an always-on app (see Client.publish)."""
         return await self._call(self.sync.publish, name, command, port, env, access, internet)
 
-    async def save_volume(self, name: str) -> Dict[str, Any]:
-        return await self._call(self.sync.save_volume, name)
+    async def save_volume(self, name: str, exclude: Optional[Sequence[str]] = None) -> Dict[str, Any]:
+        return await self._call(self.sync.save_volume, name, exclude)
 
     async def restore_volume(self, name: str) -> None:
         await self._call(self.sync.restore_volume, name)
@@ -552,9 +574,35 @@ class AsyncSandbox:
         return self._ac._iterate(functools.partial(self.sync._c._exec_stream_open, self.id, cmd, **kw))
 
     def process_output(self, pid: str, offset: int = 0, follow: bool = False) -> AsyncIterator[Dict[str, Any]]:
-        return self._ac._iterate(functools.partial(self.sync._c._process_output_open, self.id, pid, offset, follow))
+        """Output events from byte offset. With follow=True, waits until the process
+        exits, and a stream that drops before the exit event is reopened from the
+        last offset, as in the sync client."""
+        if not follow:
+            return self._ac._iterate(functools.partial(self.sync._c._process_output_open, self.id, pid, offset, False))
+        return self._follow(pid, offset)
 
-    async def start_process(self, cmd: List[str], **kw: Any) -> Dict[str, Any]:
+    async def _follow(self, pid: str, offset: int) -> AsyncIterator[Dict[str, Any]]:
+        tries = 0
+        while True:
+            it = self._ac._iterate(functools.partial(self.sync._c._process_output_open, self.id, pid, offset, True))
+            try:
+                async for ev in it:
+                    tries = 0
+                    offset = ev.get("offset", offset)
+                    yield ev
+                    if "exit" in ev:
+                        return
+            except (OSError, ValueError, http.client.HTTPException):
+                if tries >= _client.FOLLOW_RECONNECTS:
+                    raise
+            finally:
+                await it.aclose()
+            if tries >= _client.FOLLOW_RECONNECTS:
+                return
+            tries += 1
+            await asyncio.sleep(0.2 * tries)
+
+    async def start_process(self, cmd: List[str], **kw: Any) -> "Process":
         return await self._call(self.sync.start_process, cmd, **kw)
 
     async def list_processes(self) -> List[Dict[str, Any]]:

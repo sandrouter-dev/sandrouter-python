@@ -13,7 +13,7 @@ Stdlib only (Python 3.8+). API reference: https://sandrouter.dev/docs
 asyncio: sandrouter.AsyncClient, same methods with await (see sandrouter/aio.py).
 """
 
-from .client import DEFAULT_BASE_URL, MAX_FORK_COUNT, App, BatchResult, PACKAGE_REGISTRIES, Client, ExecResult, ForkManyResult, Kernel, KernelResult, RunResult, Sandbox, SandrouterError, Secret
+from .client import DEFAULT_BASE_URL, MAX_FORK_COUNT, App, BatchResult, PACKAGE_REGISTRIES, Client, ExecResult, ForkManyResult, Kernel, KernelResult, Process, RunResult, Sandbox, SandrouterError, Secret
 from .client import (BadRequestError, AuthenticationError, PaymentRequiredError, PermissionDeniedError, NotFoundError, ConflictError, PayloadTooLargeError, RateLimitError, SandboxGoneError, SandboxNotReadyError, PauseFailedError, TemplateBuildError, UnsupportedError, ServiceUnavailableError, InternalServerError)
 from typing import TYPE_CHECKING, Any
 
@@ -31,7 +31,7 @@ def __getattr__(name: str) -> Any:
         return getattr(aio, name)
     raise AttributeError("module 'sandrouter' has no attribute %r" % name)
 
-__all__ = ["App", "BatchResult", "DEFAULT_BASE_URL", "ForkManyResult", "MAX_FORK_COUNT", "PACKAGE_REGISTRIES", "Client", "ExecResult", "Kernel", "KernelResult", "RunResult", "Sandbox", "SandrouterError", "Secret",
+__all__ = ["App", "BatchResult", "DEFAULT_BASE_URL", "ForkManyResult", "MAX_FORK_COUNT", "PACKAGE_REGISTRIES", "Client", "ExecResult", "Kernel", "KernelResult", "Process", "RunResult", "Sandbox", "SandrouterError", "Secret",
            "BadRequestError", "AuthenticationError", "PaymentRequiredError", "PermissionDeniedError", "NotFoundError", "ConflictError", "PayloadTooLargeError", "RateLimitError", "SandboxGoneError", "SandboxNotReadyError", "PauseFailedError", "TemplateBuildError", "UnsupportedError", "ServiceUnavailableError", "InternalServerError"]
 # Star imports list the async names only where aio.py is installed (an older
 # served wheel may lack it); otherwise `from sandrouter import *` would fail.
@@ -39,4 +39,4 @@ import importlib.util as _ilu
 if _ilu.find_spec(__name__ + ".aio") is not None:
     __all__ += ["AsyncClient", "AsyncForkManyResult", "AsyncKernel", "AsyncSandbox"]
 del _ilu
-__version__ = "0.1.0"
+__version__ = "0.1.1"

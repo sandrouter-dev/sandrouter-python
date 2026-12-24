@@ -273,10 +273,6 @@ NO_API_CALL: Dict[str, str] = {
     "upload_file": "composes exec + write_file (both checked here); tested in test_large_files",
     "download_file": "composes exec + read_file (both checked here); tested in test_large_files",
     "wait_state": "polls get (checked here); tested in test_client",
-    # Remove these two (and add them to calls_for) when the PAUSE_ENABLED flag-flip PR (#2110)
-    # documents the pause routes in openapi.json; until then the routes are pending (#1814).
-    "pause": "POST /v1/sandboxes/{id}/pause is not in openapi.json until PAUSE_ENABLED is on; tested in test_client",
-    "resume": "POST /v1/sandboxes/{id}/resume is not in openapi.json until PAUSE_ENABLED is on; tested in test_client",
     "wait_hosted_app": "polls get_hosted_app (checked here); tested in test_client",
 }
 
@@ -292,6 +288,8 @@ def calls_for(c: Client) -> List[Tuple[str, Any]]:
                          env={"A": "1"}, labels={"k": "v"}, wait=True, wait_sec=30, network=["pypi.org"],
                          strict=True, idempotency_key="k")),
         ("create", lambda: c.create(template="repo@v1", wait=False, runtime="qsvm")),
+        ("create", lambda: c.create(wait=False, learn={"key": "github.com/acme/api", "trusted": True})),
+        ("create", lambda: c.create(wait=False, learn={"off": True})),
         ("create", lambda: c.create(provider="quicksand", internet=True, wait=False)),
         ("create", lambda: c.create(wait=False, secrets=[{"name": "GH_TOKEN", "value": "v", "hosts": ["api.github.com"], "header": "Authorization"}])),
         ("create_template", lambda: c.create_template("repo", "https://github.com/a/b", ref="main", wait=True, timeout_sec=0, poll_sec=0)),
@@ -301,9 +299,13 @@ def calls_for(c: Client) -> List[Tuple[str, Any]]:
         ("create_template", lambda: c.create_template("repo", "https://github.com/a/b", wait=False,
                                                       setup={"cmd": ["bun", "install"], "allow": ["registry.npmjs.org"], "timeoutSec": 600, "diskMiB": 8192})),
         ("create_template", lambda: c.create_template("repo", "https://github.com/a/b", wait=False, qsvm_root="docker")),
+        ("delete_template", lambda: c.delete_template("repo")),
         ("delete_template_token", lambda: c.delete_template_token("repo")),
         ("get_template", lambda: c.get_template("repo")),
         ("list_templates", lambda: c.list_templates()),
+        ("create", lambda: c.create(wait=False, runtime="qsvm", pausable=True)),
+        ("pause", lambda: c.pause(sid)),
+        ("resume", lambda: c.resume(sid)),
         ("get", lambda: c.get(sid)),
         ("list", lambda: c.list()),
         ("delete", lambda: c.delete(sid)),
@@ -316,7 +318,7 @@ def calls_for(c: Client) -> List[Tuple[str, Any]]:
         ("write_stdin", lambda: c.write_stdin(sid, pid, "x", eof=True)),
         ("kill", lambda: c.kill(sid, pid, signal="KILL")),
         ("fork", lambda: c.fork(sid, ttl_sec=60, idempotency_key="k", path="/home/user/repo")),
-        ("fork_many", lambda: c.fork_many(sid, 3, ttl_sec=60, path="/home/user/repo")),
+        ("fork_many", lambda: c.fork_many(sid, 3, ttl_sec=60, path="/home/user/repo", wait_sec=120)),
         ("save_volume", lambda: c.save_volume(sid, "v")),
         ("restore_volume", lambda: c.restore_volume(sid, "v")),
         ("list_volumes", lambda: c.list_volumes()),
@@ -348,6 +350,8 @@ def calls_for(c: Client) -> List[Tuple[str, Any]]:
         ("providers", lambda: c.providers()),
         ("billing", lambda: c.billing("2026-11")),
         ("billing", lambda: c.billing()),
+        ("account", lambda: c.account()),
+        ("delete_account", lambda: c.delete_account("u_1", forfeit_credit=True)),
     ]
 
 
