@@ -42,6 +42,10 @@ class Fake:
         self.last_fork = None
         self.stdin = None
         self.killed = None
+        self.resized = None
+        self.ws_pongs = 0
+        self.ws_resize = None
+        self.last_start = None
         self.last_stream = None
         self.leaked = "not called"
         self.scoped = {}  # sandbox id -> its active scoped keys
@@ -66,6 +70,7 @@ class Fake:
         self.last_list_query = None
         self.labels: dict = {}
         self.account_deletes: list = []
+        self.events_query = None
         self.lock = threading.Lock()
 
 
@@ -91,6 +96,63 @@ def handler(fake):
             for l in lines:
                 self.wfile.write(l)
                 self.wfile.flush()
+
+        def _ws_stream(self, u):
+            """The agent's terminal protocol (services/sandbox/agent/stream.go):
+            binary in is echoed, a resize is reported as output, "exit\\n" sends
+            the exit event and closes, "cut\\n" closes without one."""
+            import base64, hashlib, struct
+            key = self.headers.get("Sec-WebSocket-Key", "")
+            acc = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+            self.send_response(101)
+            self.send_header("Upgrade", "websocket")
+            self.send_header("Connection", "Upgrade")
+            self.send_header("Sec-WebSocket-Accept", acc)
+            self.end_headers()
+            self.wfile.flush()
+            off = int(parse_qs(u.query).get("offset", ["0"])[0])
+
+            def send(op, data):
+                n = len(data)
+                hdr = struct.pack(">BB", 0x80 | op, n) if n < 126 else struct.pack(">BBH", 0x80 | op, 126, n) if n < 65536 else struct.pack(">BBQ", 0x80 | op, 127, n)
+                self.wfile.write(hdr + data)
+                self.wfile.flush()
+
+            def recv():
+                b0, b1 = self.rfile.read(2)
+                assert b1 & 0x80, "client frames must be masked"
+                n = b1 & 0x7F
+                if n == 126:
+                    n = struct.unpack(">H", self.rfile.read(2))[0]
+                elif n == 127:
+                    n = struct.unpack(">Q", self.rfile.read(8))[0]
+                mask = self.rfile.read(4)
+                data = bytes(c ^ mask[i % 4] for i, c in enumerate(self.rfile.read(n)))
+                return b0 & 0x0F, data
+
+            send(9, b"hb")  # a ping first: the client must answer it
+            send(1, json.dumps({"gap": 3, "offset": off}).encode())
+            seen = b""
+            while True:
+                op, data = recv()
+                if op == 10:
+                    fake.ws_pongs += 1
+                    continue
+                if op == 8:
+                    return
+                if op == 1:
+                    fake.ws_resize = json.loads(data)["resize"]
+                    data = b"resized %d,%d\n" % tuple(fake.ws_resize)
+                seen += data
+                send(2, data)
+                off += len(data)
+                if seen.endswith(b"cut\n"):
+                    send(8, struct.pack(">H", 1000))
+                    return
+                if seen.endswith(b"exit\n"):
+                    send(1, json.dumps({"exit": 7, "offset": off}).encode())
+                    send(8, struct.pack(">H", 1000))
+                    return
 
         def _body(self):
             n = int(self.headers.get("Content-Length") or 0)
@@ -378,6 +440,7 @@ def handler(fake):
                 sub = segs[6] if len(segs) > 6 else ""
                 if not pid and self.command == "POST":
                     r = json.loads(self._body())
+                    fake.last_start = r
                     return self._send(201, {"pid": "p1", "cmd": r["cmd"], "running": True, "stdinOpen": r.get("stdin")})
                 if not pid:
                     return self._send(200, {"processes": [{"pid": "p1", "running": True}]})
@@ -389,6 +452,12 @@ def handler(fake):
                 if sub == "kill":
                     fake.killed = json.loads(self._body())["signal"]
                     return self._send(204)
+                if sub == "stream":
+                    return self._ws_stream(u)
+                if sub == "resize":
+                    b = json.loads(self._body())
+                    fake.resized = (pid, b["cols"], b["rows"])
+                    return self._send(200, {"pid": pid, "running": True})
                 return self._send(200, {"pid": pid, "running": False, "exitCode": 0})
             if u.path.endswith("/exec") and "stream=1" in u.query:
                 r = json.loads(self._body())
@@ -402,6 +471,12 @@ def handler(fake):
             files = fake.boxes.get(sid)
             if files is None:
                 return self._send(404, {"error": "sandbox not found"})
+            if sub == "events":
+                fake.events_query = u.query
+                return self._ndjson([b": ping\n\n",
+                                     b'event: sandbox\ndata: {"id":"%s","expiresAt":"2026-12-24T12:20:00Z"}\n\n' % sid.encode(),
+                                     b'event: expiring\ndata: {"id":"%s","expiresAt":"2026-12-24T12:20:00Z","secondsLeft":58}\n\n' % sid.encode(),
+                                     b'event: expired\ndata: {"id":"%s","expiresAt":"2026-12-24T12:20:00Z"}\n\n' % sid.encode()])
             if not sub and self.command == "GET":
                 info = {"id": sid, "provider": "quicksand"}
                 st = fake.states.get(sid)
@@ -466,6 +541,18 @@ class ClientTest(unittest.TestCase):
         self.srv.shutdown()
         self.srv.server_close()
         ClientTest.ran += 1
+
+    def test_sandbox_events(self):
+        # More cases (reconnect, drops, async) in test_events.py.
+        sbx = self.sr.create()
+        evs = list(sbx.sandbox_events())
+        self.assertEqual([e["type"] for e in evs], ["sandbox", "expiring", "expired"])
+        self.assertEqual(evs[1], {"type": "expiring", "id": sbx.id, "expiresAt": "2026-12-24T12:20:00Z", "secondsLeft": 58})
+        self.assertEqual(self.fake.events_query, "")
+        got = []
+        sbx.on_expiring(120, got.append)
+        self.assertEqual([e["secondsLeft"] for e in got], [58])
+        self.assertEqual(self.fake.events_query, "before=120")
 
     def test_base_url_from_env(self):
         # SANDROUTER_BASE_URL points the client at a local or self-hosted router.
@@ -723,9 +810,95 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(self.fake.stdin, "input<EOF>")
         sbx.kill("p1", "KILL")
         self.assertEqual(self.fake.killed, "KILL")
+        sbx.start_process(["bash"], pty=True, cols=100, rows=30)
+        self.assertEqual({k: self.fake.last_start.get(k) for k in ("pty", "cols", "rows")}, {"pty": True, "cols": 100, "rows": 30})
+        sbx.start_process(["sleep", "1"])
+        self.assertNotIn("pty", self.fake.last_start)
+        sbx.resize_process("p1", 120, 40)
+        self.assertEqual(self.fake.resized, ("p1", 120, 40))
         with self.assertRaises(SandrouterError) as cm:
             self.sr.list_processes("sr_nope")
         self.assertTrue(cm.exception.not_found)
+
+    def test_attach_process(self):
+        sbx = self.sr.sandbox(self.sr.create().id)
+        with sbx.attach_process("p1", offset=5) as term:
+            term.resize(120, 40)
+            first = term.read()  # answers the server's ping on the way
+            big = b"x" * (100 << 10)  # more than one frame: write splits it
+            term.write(big)
+            term.write("echo hi\nexit\n")
+            out = first + b"".join(term)
+        want = b"resized 120,40\n" + big + b"echo hi\nexit\n"
+        self.assertEqual(len(out), len(want))
+        self.assertEqual(out, want)
+        self.assertEqual(term.exit_code, 7)
+        self.assertEqual((term.gap, term.offset), (3, 5 + len(want)))
+        self.assertEqual(self.fake.ws_resize, [120, 40])
+        self.assertEqual(self.fake.ws_pongs, 1)
+        # Closed before the exit event: an error, never a clean end.
+        term = self.sr.attach_process(sbx.id, "p1", offset=5)
+        term.write("make\ncut\n")
+        self.assertEqual(term.read(3), b"mak")
+        self.assertEqual(term.offset, 8)  # only what read() returned
+        with self.assertRaises(sandrouter.TerminalClosedError):
+            while True:
+                term.read()
+        self.assertIsNone(term.exit_code)
+        self.assertEqual(term.offset, 5 + len(b"make\ncut\n"))
+        term.close()
+        with self.assertRaises(NotFoundError):
+            self.sr.attach_process("sr_nope", "p1")
+        # A 503 on the handshake is retried, as for every other call.
+        self.fake.fail503 = 1
+        with self.sr.attach_process(sbx.id, "p1") as t:
+            t.write("exit\n")
+            self.assertEqual(b"".join(t), b"exit\n")
+        self.assertEqual(self.fake.fail503, 0)
+        # Through an HTTP proxy with credentials: CONNECT carries Proxy-Authorization.
+        import base64, select, socket as so
+        lst = so.socket()
+        lst.bind(("127.0.0.1", 0))
+        lst.listen(1)
+        seen = {}
+
+        def proxy():
+            c, _ = lst.accept()
+            head = b""
+            while b"\r\n\r\n" not in head:
+                head += c.recv(4096)
+            lines = head.split(b"\r\n")
+            seen["connect"] = lines[0].decode()
+            seen["auth"] = next((l.split(b": ", 1)[1].decode() for l in lines if l.lower().startswith(b"proxy-authorization:")), None)
+            up = so.create_connection(("127.0.0.1", self.srv.server_address[1]))
+            c.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            while True:
+                r, _, _ = select.select([c, up], [], [], 5)
+                if not r:
+                    break
+                for a in r:
+                    d = a.recv(65536)
+                    if not d:
+                        c.close(); up.close(); return
+                    (up if a is c else c).sendall(d)
+        threading.Thread(target=proxy, daemon=True).start()
+        with mock.patch.dict(os.environ, {"http_proxy": "http://al%40ice:s3cr%3At@127.0.0.1:" + str(lst.getsockname()[1]), "no_proxy": ""}):
+            with self.sr.attach_process(sbx.id, "p1") as t:
+                t.write("exit\n")
+                self.assertEqual(b"".join(t), b"exit\n")
+        lst.close()
+        self.assertTrue(seen["connect"].startswith("CONNECT 127.0.0.1:%d HTTP/1." % self.srv.server_address[1]), seen["connect"])
+        self.assertEqual(seen["auth"], "Basic " + base64.b64encode(b"al@ice:s3cr:t").decode())
+
+        # The asyncio wrapper: same terminal, awaited.
+        import asyncio
+
+        async def run_async():
+            async with sandrouter.AsyncClient(api_key=KEY, base_url=self.url) as ac:
+                async with await ac.sandbox(sbx.id).attach_process("p1") as t:
+                    await t.write(b"exit\n")
+                    return b"".join([c async for c in t]), t.exit_code
+        self.assertEqual(asyncio.run(run_async()), (b"exit\n", 7))
 
     def test_idempotent_create_retry_after_dropped_connection(self):
         self.fake.drop_creates = 1
@@ -865,6 +1038,16 @@ class ClientTest(unittest.TestCase):
         with self.assertRaises(TimeoutError):
             sbx.wait_state("paused", timeout_sec=0.3)
         self.assertLess(time.monotonic() - t0, 2)
+    def test_wait_state_sees_a_quick_resume_quickly(self):
+        # wait_state polls every 50 ms for the first 2 s: a resume that is ready after
+        # 0.4 s is seen within about one poll (the 0.25 s backoff saw it up to ~0.35 s
+        # late; bench-4 round e: ~450 ms of the w02 resume).
+        sbx = self.sr.create(pausable=True)
+        self.fake.states[sbx.id] = "resuming"
+        threading.Timer(0.4, lambda: self.fake.states.__setitem__(sbx.id, "ready")).start()
+        t0 = time.monotonic()
+        self.assertEqual(sbx.wait_state("ready", timeout_sec=30)["state"], "ready")
+        self.assertLess(time.monotonic() - t0, 0.55)
     def test_wait_paused_fails_fast_when_pause_fails(self):
         # A failed checkpoint puts the sandbox back to ready, still running: wait_state(paused)
         # raises PauseFailedError at once, not a TimeoutError after timeout_sec.
@@ -948,6 +1131,9 @@ class ClientTest(unittest.TestCase):
     def test_previews(self):
         sbx = self.sr.create()
         self.assertEqual(sbx.open_preview(3000)["url"], "https://3000-x-secret.preview.sandrouter.ai/")
+        self.assertEqual(sbx.open_preview(3000).url, "https://3000-x-secret.preview.sandrouter.ai/")
+        with self.assertRaises(AttributeError):
+            _ = sbx.open_preview(3000).nope
         sbx.close_previews()
 
     def test_open_live_view(self):
@@ -1032,6 +1218,7 @@ class ClientTest(unittest.TestCase):
         self.assertEqual([s.id for s in r.sandboxes], ["sr_fork1", "sr_fork2", "sr_fork3"])
         self.assertIsInstance(r.sandboxes[0], sandrouter.Sandbox)
         self.assertEqual((r.failed, len(r.errors)), (1, 1))
+        self.assertEqual(([c.id for c in r], len(r), r[2].id), (["sr_fork1", "sr_fork2", "sr_fork3"], 3, "sr_fork3"))
         self.assertEqual(self.fake.last_fork, {"ttlSec": 600, "path": "/home/user/repo", "count": 4})
         self.assertEqual(self.fake.idem_keys[n:], [None])  # the server refuses a key with count > 1
         for bad in (0, 1, 101, 2.0, True):

@@ -31,6 +31,9 @@ class Disk:
         self.corrupt_next_put = False
         self.corrupt_next_get = False
         self.put_delay = 0.0
+        # Non-empty PUTs that fail before they write anything: "drop" closes the
+        # connection with no answer, "502" answers 502 (the doctest large_file flake).
+        self.fail_puts: List[str] = []
         self.offset = ""  # PUT ?offset=N: "" ignores it (old router), "501", or "ok" (in place)
         self.cmds: List[str] = []
         self.lock = threading.Lock()
@@ -76,6 +79,14 @@ def handler(disk: Disk) -> Any:
                     data = self._body()
                     if disk.put_delay:
                         time.sleep(disk.put_delay)
+                    with disk.lock:
+                        fail = disk.fail_puts.pop(0) if data and disk.fail_puts else ""
+                    if fail == "drop":
+                        self.close_connection = True
+                        self.connection.shutdown(2)
+                        return
+                    if fail == "502":
+                        return self._send(502, {"error": "sandbox unreachable"})
                     with disk.lock:
                         disk.puts.append(len(data))
                         if disk.corrupt_next_put and data:
@@ -186,6 +197,28 @@ class LargeFilesTest(unittest.TestCase):
         with open(self.remote("keep.bin"), "rb") as f:
             self.assertEqual(f.read(), b"old")
         self.assertEqual(self.leftovers(), [])
+
+    def test_upload_retries_a_dropped_or_502_part(self) -> None:
+        # A part PUT writes the same bytes to the same place, so a dropped
+        # connection or a 502 is sent again instead of failing the whole upload.
+        # Both upload paths (joined parts and in place), both transports.
+        for mode in ("", "ok"):
+            for pooled in (True, False):
+                with self.subTest(offset=mode, pooled=pooled):
+                    sr = Client(api_key=KEY, base_url=self.url)
+                    if not pooled:
+                        sr._pool = None
+                    self.disk.offset, self.disk.puts = mode, []
+                    self.disk.fail_puts = ["drop", "502"]
+                    data = os.urandom(3 * CAP + 7)
+                    r = sr.sandbox("sr_1").upload_file(io.BytesIO(data), self.remote("rt.bin"), part_mib=1, concurrency=2)
+                    self.assertEqual(r["sha256"], hashlib.sha256(data).hexdigest())
+                    with open(self.remote("rt.bin"), "rb") as f:
+                        self.assertEqual(f.read(), data)
+                    self.assertEqual(self.disk.fail_puts, [])
+                    self.assertEqual(len([n for n in self.disk.puts if n]), 4)  # failed tries write nothing
+                    self.assertEqual(self.leftovers(), [])
+                    sr.close()
 
     def test_upload_from_file_object_and_small_file_is_one_request(self) -> None:
         self.sbx.upload_file(io.BytesIO(b"hello"), self.remote("small.txt"), part_mib=1)

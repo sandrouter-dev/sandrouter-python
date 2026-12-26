@@ -34,11 +34,13 @@ asyncio.run() calls), but not from two loops at the same time.
 import asyncio
 import functools
 import http.client
+import inspect
 import json
 import socket
+import ssl
 import threading
 from concurrent.futures import Executor, ThreadPoolExecutor
-from typing import Any, AsyncGenerator, AsyncIterator, Awaitable, Callable, Coroutine, Dict, Generator, List, Optional, Sequence, Tuple, TypeVar, Union
+from typing import Any, AsyncGenerator, AsyncIterator, Awaitable, Callable, Coroutine, Dict, Generator, Iterator, List, Optional, Sequence, Tuple, TypeVar, Union
 
 from . import client as _client
 from .client import DEFAULT_BASE_URL, BatchResult, Client, ExecResult, ForkManyResult, Kernel, KernelResult, Process, RunResult, Sandbox, SandrouterError, Secret
@@ -97,20 +99,22 @@ class AsyncClient:
 
     def __init__(
         self,
-        api_key: Optional[str] = None,
+        api_key: Union[str, Callable[[], str], None] = None,
         base_url: str = DEFAULT_BASE_URL,
         max_retries: int = 2,
         timeout: float = 300.0,
         max_workers: int = 16,
         executor: Optional[Executor] = None,
         max_concurrent_runs: int = 4,
+        ssl_context: Optional[ssl.SSLContext] = None,
     ):
         """Same arguments as Client, plus the thread pool: max_workers threads
         (each keeps its own connection alive), or your own executor (not shut
         down by aclose()). max_concurrent_runs queues run_code/run_batch calls
         beyond that many at once (the API allows 4 runs at once per account),
         so asyncio.gather over many runs waits instead of failing with 429."""
-        self.sync = Client(api_key=api_key, base_url=base_url, max_retries=max_retries, timeout=timeout)
+        self.sync = Client(api_key=api_key, base_url=base_url, max_retries=max_retries, timeout=timeout,
+                           ssl_context=ssl_context)
         self._own = executor is None
         self._ex: Executor = executor or ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="sandrouter")
         self._max_runs = max(1, max_concurrent_runs)
@@ -350,7 +354,7 @@ class AsyncClient:
     async def delete_account(self, confirm: str, forfeit_credit: bool = False) -> None:
         return await self._call(self.sync.delete_account, confirm, forfeit_credit)
 
-    async def _iterate(self, open_: Callable[[], Any]) -> AsyncGenerator[Dict[str, Any], None]:
+    async def _iterate(self, open_: Callable[[], Any], raw: bool = False) -> AsyncGenerator[Any, None]:
         # Each stream opens and reads its HTTP response on its own thread, so a
         # long follow-stream never holds a worker of the shared pool. On break,
         # cancel or error the socket is shut down from here, which unblocks a
@@ -369,6 +373,9 @@ class AsyncClient:
                 line = await loop.run_in_executor(ex, resp.readline)
                 if not line:
                     return
+                if raw:  # every line as bytes, blank ones too (server-sent events)
+                    yield line
+                    continue
                 line = line.strip()
                 if line:
                     yield json.loads(line)
@@ -409,6 +416,15 @@ class AsyncForkManyResult:
     def __repr__(self) -> str:
         return "AsyncForkManyResult(sandboxes=%r, failed=%d)" % ([s.id for s in self.sandboxes], self.failed)
 
+    def __iter__(self) -> Iterator["AsyncSandbox"]:
+        return iter(self.sandboxes)
+
+    def __len__(self) -> int:
+        return len(self.sandboxes)
+
+    def __getitem__(self, i: int) -> "AsyncSandbox":
+        return self.sandboxes[i]
+
 
 class AsyncApp:
     """Async twin of App. `async with` deletes its sandbox on exit."""
@@ -427,6 +443,56 @@ class AsyncApp:
 
     async def __aexit__(self, *exc: Any) -> None:
         await self.sandbox.delete()
+
+
+class AsyncTerminal:
+    """The asyncio face of a Terminal: the blocking socket calls run on the
+    default executor (not the client's pool, which a long read would hold).
+    Read and write from different tasks at once; keep a task reading so pings
+    are answered. `async for chunk in term` yields output until exit."""
+
+    def __init__(self, term: "_client.Terminal"):
+        self.sync = term
+
+    @property
+    def exit_code(self) -> Optional[int]:
+        return self.sync.exit_code
+
+    @property
+    def offset(self) -> int:
+        return self.sync.offset
+
+    @property
+    def gap(self) -> int:
+        return self.sync.gap
+
+    async def _run(self, fn: Callable[..., Any], *a: Any) -> Any:
+        return await asyncio.get_running_loop().run_in_executor(None, fn, *a)
+
+    async def read(self, n: int = 65536) -> bytes:
+        return await self._run(self.sync.read, n)
+
+    async def write(self, data: Union[str, bytes]) -> int:
+        return await self._run(self.sync.write, data)
+
+    async def resize(self, cols: int, rows: int) -> None:
+        await self._run(self.sync.resize, cols, rows)
+
+    async def close(self) -> None:
+        await self._run(self.sync.close)
+
+    async def __aenter__(self) -> "AsyncTerminal":
+        return self
+
+    async def __aexit__(self, *exc: Any) -> None:
+        await self.close()
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        while True:
+            b = await self.read()
+            if not b:
+                return
+            yield b
 
 
 class AsyncSandbox:
@@ -502,13 +568,62 @@ class AsyncSandbox:
     async def set_ttl(self, ttl_sec: int) -> Dict[str, Any]:
         return await self._call(self.sync.set_ttl, ttl_sec)
 
-    async def pause(self) -> Dict[str, Any]:
-        """See Client.pause."""
-        return await self._call(self.sync.pause)
+    def sandbox_events(self, before: Optional[Sequence[int]] = None) -> AsyncIterator[Dict[str, Any]]:
+        """`async for ev in sbx.sandbox_events():` lifetime events until "expired" or
+        "deleted", reconnecting and de-duplicating as in Client.sandbox_events."""
+        return self._events(before)
 
-    async def resume(self) -> Dict[str, Any]:
+    async def _events(self, before: Optional[Sequence[int]]) -> AsyncGenerator[Dict[str, Any], None]:
+        st = _client._SandboxEventStream(before)
+        tries = 0
+        while True:
+            st.new_stream()
+            err: Optional[BaseException] = None
+            it = self._ac._iterate(functools.partial(self.sync._c._sandbox_events_open, self.id, before), raw=True)
+            try:
+                async for line in it:
+                    ev = st.feed(line)
+                    if ev is not None:
+                        yield ev
+                    if st.done:
+                        return
+                    if st.again:
+                        break
+            except (OSError, ValueError, http.client.HTTPException) as e:
+                err = e
+            finally:
+                await it.aclose()
+            if st.news:
+                tries = 0
+            if not st.again:
+                if tries >= _client.FOLLOW_RECONNECTS:
+                    if err is not None:
+                        raise err
+                    raise ConnectionError("sandrouter: event stream ended before expired or deleted")
+                tries += 1
+                await asyncio.sleep(0.2 * tries)
+
+    async def on_expiring(self, lead: int, fn: Callable[[Dict[str, Any]], Any]) -> None:
+        """Calls fn(event) (awaited if it returns an awaitable) once this sandbox has
+        lead seconds or less left; returns when it expires or is deleted. See
+        Sandbox.on_expiring."""
+        it = self._events([lead])
+        try:
+            async for ev in it:
+                if ev["type"] == "expiring":
+                    r = fn(ev)
+                    if inspect.isawaitable(r):
+                        await r
+        finally:
+            await it.aclose()
+
+    async def pause(self, wait: bool = False) -> Dict[str, Any]:
+        """See Client.pause."""
+        return await self._call(self.sync.pause, wait=wait)
+
+    async def resume(self, wait: bool = False) -> Dict[str, Any]:
         """See Client.resume."""
-        return await self._call(self.sync.resume)
+        return await self._call(self.sync.resume, wait=wait)
 
     async def wait_state(self, state: str, timeout_sec: float = 300) -> Dict[str, Any]:
         """See Client.wait_state. Runs on a pool thread (it sleeps between polls)."""
@@ -617,6 +732,15 @@ class AsyncSandbox:
 
     async def kill(self, pid: str, signal: str = "TERM") -> None:
         await self._call(self.sync.kill, pid, signal)
+
+    async def resize_process(self, pid: str, cols: int, rows: int) -> None:
+        await self._call(self.sync.resize_process, pid, cols, rows)
+
+    async def attach_process(self, pid: str, offset: int = 0) -> "AsyncTerminal":
+        """A terminal (WebSocket) on a process started with pty=True; see
+        Client.attach_process. `async with await sbx.attach_process(pid) as t:`"""
+        loop = asyncio.get_running_loop()
+        return AsyncTerminal(await loop.run_in_executor(None, self.sync.attach_process, pid, offset))
 
     def kernel(self, python: str = "python3", env: Optional[Dict[str, str]] = None,
                cwd: Optional[str] = None) -> "_AwaitableContext[AsyncKernel]":

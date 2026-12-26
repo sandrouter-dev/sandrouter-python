@@ -6,6 +6,9 @@ import http.client
 import json
 import os
 import random
+import socket
+import ssl
+import struct
 import threading
 import time
 import uuid
@@ -131,8 +134,9 @@ class _Pool:
 
     IDLE_SEC = 60.0  # replace a connection idle longer than this: the server may have closed it
 
-    def __init__(self, base: str, timeout: float):
+    def __init__(self, base: str, timeout: float, context: Optional[ssl.SSLContext] = None):
         u = urllib.parse.urlsplit(base)
+        self.context = context
         self.https = u.scheme == "https"
         self.netloc = u.netloc
         self.prefix = u.path
@@ -156,8 +160,10 @@ class _Pool:
             self._drop(c)  # closed by close(), or idle long enough that the server may have closed it
             c = None
         if c is None:
-            cls = http.client.HTTPSConnection if self.https else http.client.HTTPConnection
-            c = cls(self.netloc, timeout=self.timeout)
+            if self.https:
+                c = http.client.HTTPSConnection(self.netloc, timeout=self.timeout, context=self.context)
+            else:
+                c = http.client.HTTPConnection(self.netloc, timeout=self.timeout)
             self.local.conn = c
             with self._lock:
                 self._conns.add(c)
@@ -234,6 +240,120 @@ def _follow_events(resp: Any, offset: int, reopen: Callable[[int], Any]) -> Iter
             tries += 1
             time.sleep(0.2 * tries)
             resp = reopen(offset)
+    return events()
+
+
+# Lead times in seconds before expiry for "expiring" when none are given (the server's default).
+DEFAULT_EXPIRING_LEADS = (300, 60)
+
+
+class _SandboxEventStream:
+    """Reads GET /v1/sandboxes/{id}/events (server-sent events) line by line,
+    for the sync and async clients. Across the streams of one sandbox_events
+    call it hides what a new stream repeats: its "sandbox" event (passed on as
+    "ttl" if the expiry moved meanwhile) and an "expiring" for a lead time
+    already delivered for the same expiresAt."""
+
+    def __init__(self, before: Optional[Sequence[int]]):
+        self.leads: List[int] = list(before or DEFAULT_EXPIRING_LEADS)
+        self.started = False
+        self.expires_at: Any = None
+        self.delivered: Set[Tuple[Any, int]] = set()
+        self.new_stream()
+
+    def new_stream(self) -> None:
+        self.typ = ""
+        self.data: Optional[str] = None
+        self.first = True
+        self.news = False  # an event or ping beyond the first "sandbox": the stream works
+        self.again = False  # "reconnect": open the next stream at once
+        self.done = False  # "expired" or "deleted": the end
+
+    def _lead(self, seconds_left: int) -> int:
+        # The shortest lead at or above seconds_left: the server sends a lead
+        # once that much or less is left.
+        above = [l for l in self.leads if l >= seconds_left]
+        return min(above) if above else seconds_left
+
+    def feed(self, raw: bytes) -> Optional[Dict[str, Any]]:
+        """Takes one line; returns the event to deliver, if this line ends one."""
+        line = raw.decode("utf-8").rstrip("\r\n")
+        if line.startswith(":"):  # ": ping"
+            self.news = True
+            return None
+        if line:
+            k, _, v = line.partition(":")
+            v = v[1:] if v.startswith(" ") else v
+            if k == "event":
+                self.typ = v
+            elif k == "data":
+                self.data = v if self.data is None else self.data + "\n" + v
+            return None
+        if self.data is None:
+            return None
+        typ, data = self.typ or "message", self.data
+        self.typ, self.data = "", None
+        if not self.first or typ != "sandbox":
+            self.news = True
+        self.first = False
+        ev: Dict[str, Any] = {"type": typ}
+        ev.update(json.loads(data))
+        ev["type"] = typ
+        if typ == "reconnect":
+            self.again = True
+            return None
+        if typ == "sandbox":
+            if self.started:
+                if ev.get("expiresAt") == self.expires_at:
+                    return None
+                ev["type"] = "ttl"
+            self.started = True
+            self.expires_at = ev.get("expiresAt")
+        elif typ == "ttl":
+            self.expires_at = ev.get("expiresAt")
+        elif typ == "expiring":
+            key = (ev.get("expiresAt"), int(ev.get("lead") or 0) or self._lead(int(ev.get("secondsLeft") or 0)))
+            if key in self.delivered:
+                return None
+            self.delivered.add(key)
+        elif typ in ("expired", "deleted"):
+            self.done = True
+        return ev
+
+
+def _sandbox_events(resp: Any, before: Optional[Sequence[int]], reopen: Callable[[], Any]) -> Iterator[Dict[str, Any]]:
+    """The events of sandbox_events across streams: "reconnect" opens the next
+    stream at once; a stream that ends or breaks without "expired" or "deleted"
+    is reopened up to FOLLOW_RECONNECTS times in a row without news, then raises."""
+    def events() -> Iterator[Dict[str, Any]]:
+        nonlocal resp
+        st = _SandboxEventStream(before)
+        tries = 0
+        while True:
+            st.new_stream()
+            err: Optional[BaseException] = None
+            try:
+                with resp:
+                    for line in resp:
+                        ev = st.feed(line)
+                        if ev is not None:
+                            yield ev
+                        if st.done:
+                            return
+                        if st.again:
+                            break
+            except (OSError, ValueError, http.client.HTTPException) as e:
+                err = e
+            if st.news:
+                tries = 0
+            if not st.again:
+                if tries >= FOLLOW_RECONNECTS:
+                    if err is not None:
+                        raise err
+                    raise ConnectionError("sandrouter: event stream ended before expired or deleted")
+                tries += 1
+                time.sleep(0.2 * tries)
+            resp = reopen()
     return events()
 
 
@@ -360,6 +480,9 @@ class PauseFailedError(SandrouterError):
 # A "ready" read right after pause() may be stale (another API replica whose watch cache has
 # not seen the pause yet). A failed checkpoint never comes back within a second.
 _PAUSE_STALE_SEC = 1.0
+# wait_state polls every _WAIT_FAST_POLL s for the first _WAIT_FAST_SEC s.
+_WAIT_FAST_SEC = 2.0
+_WAIT_FAST_POLL = 0.05
 
 
 _BY_STATUS = {
@@ -386,6 +509,157 @@ def _api_error(status: int, message: str, retry_after: Optional[str] = None) -> 
     return (cls or SandrouterError)(status, message, ra)
 
 
+class TerminalClosedError(ConnectionError):
+    """Terminal.read: the stream ended before the process's exit event (the
+    stream time limit, a rollout, a dropped connection). The process may still
+    be running: reconnect with attach_process(..., offset=term.offset)."""
+
+
+_WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+_TERM_FRAME_MAX = 32 << 10  # the agent reads at most 64 KiB per frame
+_TERM_MESSAGE_MAX = 1 << 20
+
+
+class Terminal:
+    """A WebSocket attached to a process started with pty=True (attach_process).
+
+    read() returns output and b"" after the process exits (exit_code is then
+    set), or raises TerminalClosedError if the stream ended first. write()
+    sends keystrokes; write() and resize() may be called from another thread
+    while one thread reads. Keep a thread calling read() even if you only
+    write: pings are answered there, and the server closes a socket whose
+    pings go unanswered. Iterating yields output chunks until exit.
+    """
+
+    def __init__(self, sock: socket.socket, rfile: Any, offset: int):
+        self._sock = sock
+        self._rfile = rfile
+        self._wlock = threading.Lock()
+        self._buf = b""
+        self._err: Optional[BaseException] = None
+        self._eof = False
+        self.offset = offset  # just after the output read() has returned: resume here
+        self.gap = 0  # output bytes dropped from the ring before they were sent
+        self.exit_code: Optional[int] = None  # set once the exit event arrived (-1: killed)
+
+    def read(self, n: int = 65536) -> bytes:
+        while not self._buf:
+            if self._eof:
+                return b""
+            if self._err is not None:
+                raise self._err
+            try:
+                op, data = self._read_message()
+            except (EOFError, OSError) as e:
+                if self.exit_code is not None:
+                    self._eof = True
+                    continue
+                self._err = TerminalClosedError(
+                    "sandrouter: terminal stream closed before the process exited; reconnect with offset=%d (%s)" % (self.offset, e or "closed"))
+                continue
+            if op == 2:
+                self._buf = data
+            elif op == 1:
+                try:
+                    ev = json.loads(data)
+                except ValueError:
+                    continue
+                self.gap += int(ev.get("gap") or 0)
+                self.offset = int(ev.get("offset", self.offset))
+                if ev.get("exit") is not None:
+                    self.exit_code = int(ev["exit"])
+        out, self._buf = self._buf[:n], self._buf[n:]
+        self.offset += len(out)
+        return out
+
+    def __iter__(self) -> Iterator[bytes]:
+        while True:
+            b = self.read()
+            if not b:
+                return
+            yield b
+
+    def write(self, data: Union[str, bytes]) -> int:
+        b = data.encode() if isinstance(data, str) else bytes(data)
+        for i in range(0, len(b), _TERM_FRAME_MAX):
+            self._send(2, b[i:i + _TERM_FRAME_MAX])
+        return len(b)
+
+    def resize(self, cols: int, rows: int) -> None:
+        self._send(1, json.dumps({"resize": [cols, rows]}).encode())
+
+    def close(self) -> None:
+        """Closes the terminal (the process keeps running)."""
+        try:
+            self._send(8, struct.pack(">H", 1000))
+        except OSError:
+            pass
+        try:
+            self._sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        self._sock.close()
+
+    def __enter__(self) -> "Terminal":
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.close()
+
+    def _send(self, op: int, data: bytes) -> None:
+        n = len(data)
+        if n < 126:
+            hdr = struct.pack(">BB", 0x80 | op, 0x80 | n)
+        elif n <= 0xFFFF:
+            hdr = struct.pack(">BBH", 0x80 | op, 0x80 | 126, n)
+        else:
+            hdr = struct.pack(">BBQ", 0x80 | op, 0x80 | 127, n)
+        mask = os.urandom(4)
+        # Masking (RFC 6455 5.3) via one big-int XOR: fast without numpy.
+        m = (mask * (n // 4 + 1))[:n]
+        body = (int.from_bytes(data, "big") ^ int.from_bytes(m, "big")).to_bytes(n, "big") if n else b""
+        with self._wlock:
+            self._sock.sendall(hdr + mask + body)
+
+    def _need(self, k: int) -> bytes:
+        b = self._rfile.read(k)
+        if len(b) < k:
+            raise EOFError("connection ended")
+        return b
+
+    def _read_message(self) -> Tuple[int, bytes]:
+        op, msg = 0, b""
+        while True:
+            b0, b1 = self._need(2)
+            if b1 & 0x80:
+                raise EOFError("masked server frame")
+            ln = b1 & 0x7F
+            if ln == 126:
+                ln = struct.unpack(">H", self._need(2))[0]
+            elif ln == 127:
+                ln = struct.unpack(">Q", self._need(8))[0]
+            if ln + len(msg) > _TERM_MESSAGE_MAX:
+                raise EOFError("message too large")
+            data = self._need(ln) if ln else b""
+            fop = b0 & 0x0F
+            if fop == 8:  # close: answer, then end
+                try:
+                    self._send(8, data[:2] or struct.pack(">H", 1000))
+                except OSError:
+                    pass
+                raise EOFError("closed by server")
+            if fop == 9:
+                self._send(10, data)
+                continue
+            if fop == 10:
+                continue
+            if fop != 0:
+                op = fop
+            msg += data
+            if b0 & 0x80:
+                return op, msg
+
+
 class ExecResult:
     """Result of a command. A non-zero exit code is a result, not an exception."""
 
@@ -398,6 +672,9 @@ class ExecResult:
         self.truncated: bool = d.get("truncated", False)
         self.timed_out: bool = d.get("timedOut", False)
         self.error: Optional[str] = d.get("error")
+        # The sandbox ran out of memory and the kernel killed the command
+        # (microVM sandboxes; exit_code is 137). The sandbox keeps running.
+        self.oom_killed: bool = bool(d.get("oomKilled"))
 
     @property
     def ok(self) -> bool:
@@ -513,17 +790,31 @@ def _env_base_url_ok(raw: str) -> bool:
 class Client:
     def __init__(
         self,
-        api_key: Optional[str] = None,
+        api_key: Union[str, Callable[[], str], None] = None,
         base_url: Optional[str] = None,
         max_retries: int = 2,
         timeout: float = 300.0,
+        ssl_context: Optional[ssl.SSLContext] = None,
     ):
         """api_key defaults to $SANDROUTER_API_KEY; base_url to $SANDROUTER_BASE_URL
-        (https, or http to localhost only), then DEFAULT_BASE_URL. 503s are retried max_retries times."""
-        key = api_key or os.environ.get("SANDROUTER_API_KEY")
+        (https, or http to localhost only), then DEFAULT_BASE_URL. 503s are retried max_retries times.
+
+        api_key may also be a function that returns the current token, for
+        credentials that expire (a Google ID token in a self-hosted install).
+        It is called before every request, so it should cache the token and
+        refresh it shortly before expiry.
+
+        ssl_context: the TLS settings for every connection the client opens
+        (requests, streams, stdin, through HTTPS_PROXY too), for example
+        ssl.create_default_context(cafile="ca.crt") to trust a private CA.
+        Default: the system trust store."""
+        key: Union[str, Callable[[], str], None] = api_key or os.environ.get("SANDROUTER_API_KEY")
         if not key:
             raise ValueError("sandrouter: no API key; pass api_key or set SANDROUTER_API_KEY")
-        self._key = key
+        self._key_src = key
+        self._ssl = ssl_context
+        self._opener = _opener if ssl_context is None else urllib.request.build_opener(
+            _NoRedirect, urllib.request.HTTPSHandler(context=ssl_context))
         env_base = os.environ.get("SANDROUTER_BASE_URL")
         if not base_url and env_base and not _env_base_url_ok(env_base):
             raise ValueError("sandrouter: SANDROUTER_BASE_URL %r must be https://HOST (or http:// to localhost), "
@@ -535,7 +826,17 @@ class Client:
         # every request keeps going through urllib.
         scheme = urllib.parse.urlsplit(self._base).scheme
         proxied = scheme in urllib.request.getproxies() and not urllib.request.proxy_bypass(urllib.parse.urlsplit(self._base).hostname or "")
-        self._pool: Optional[_Pool] = None if proxied else _Pool(self._base, timeout)
+        self._pool: Optional[_Pool] = None if proxied else _Pool(self._base, timeout, ssl_context)
+
+    @property
+    def _key(self) -> str:
+        """The token for the next request: api_key, or what the api_key function returns now."""
+        if isinstance(self._key_src, str):
+            return self._key_src
+        k = self._key_src()
+        if not k:
+            raise ValueError("sandrouter: the api_key function returned no token")
+        return k
 
     def close(self) -> None:
         """Closes this thread's kept-alive connection (optional; also on garbage collection)."""
@@ -553,8 +854,8 @@ class Client:
     def run_code(self, code: str, language: str = "javascript", timeout_ms: Optional[int] = None) -> RunResult:
         """Runs code in a fresh, isolated environment: no sandbox to create or
         delete, no network, no file system, nothing kept between calls (~12 ms
-        end to end; Python ~15-20 ms). language: "javascript", "typescript" or "python". Code and output are capped at
-        64 KiB; timeout_ms defaults to 5000, at most 10000.
+        end to end; Python ~15-20 ms). language: "javascript", "typescript" or "python". Code is capped at 256 KiB, output at
+        64 KiB; timeout_ms defaults to 5000, at most 30000.
 
         Safe to retry (a run changes nothing outside its environment), so
         dropped connections and 429 (at most 4 runs at once per account) are retried."""
@@ -663,11 +964,16 @@ class Client:
             the whole disk is billed from 2026-12-17 at $0.0002 per GiB-hour
             (12 GiB: $0.0024/h).
         runtime: Sandrouter sandboxes only; the isolation runtime. "qsvm" is our
-            own microVM runtime (own virtual machine and kernel; default image or
-            a template; secrets give 400; no network unless the template has a
-            qsvmRoot such as "docker", a network is accepted but has no effect).
-            "gvisor" supports every option. None is gvisor for now. Other
-            values: 400 "not available here".
+            own microVM runtime (own virtual machine and kernel; the default
+            image, a template with a qsvm disk, or a public Docker Hub/GHCR
+            image once its qsvm disk is converted, else 400; up to 8 vCPUs;
+            network allow and internet work; strict and secrets give 400).
+            "gvisor" supports every option. None is qsvm, except that today it
+            still runs on gvisor when qsvm can't serve the request (an image
+            from another registry, a public image with no qsvm disk yet,
+            strict, secrets, size, a pause qsvm refuses); the sandbox's
+            runtime then says "gvisor". Other values: 400 "not available
+            here".
         secrets: credentials the sandbox can use but never read, each
             sandrouter.Secret dicts: {"name": ENV_VAR, "value": ..., "hosts": [...],
             "header": optional}.
@@ -955,19 +1261,29 @@ class Client:
                           "application/json", timeout=self._exec_timeout(kw.get("timeout_sec")))
 
     def start_process(self, id: str, cmd: List[str], env: Optional[Dict[str, str]] = None,
-                      cwd: Optional[str] = None, stdin: bool = True) -> "Process":
+                      cwd: Optional[str] = None, stdin: bool = True, pty: bool = False,
+                      cols: Optional[int] = None, rows: Optional[int] = None) -> "Process":
         """Starts a background process (no timeout). Returns {"pid", "running", ...}
         as a Process (a dict that also has .pid).
 
         stdin: keep the process's stdin open for write_stdin (default, as other
             sandbox SDKs do, so start_process + write_stdin works without a flag).
             stdin=False gives the process an empty stdin (EOF at once): use it for
-            commands that would otherwise wait for input."""
+            commands that would otherwise wait for input.
+        pty=True runs it on a pseudo-terminal (implies stdin): isatty is true, the
+            terminal echoes, "\\x03" on stdin sends SIGINT, output is one "stdout"
+            stream. cols/rows set its size (default 80x24); see resize_process."""
         body: Dict[str, Any] = {"cmd": list(cmd), "stdin": stdin}
         if env is not None:
             body["env"] = env
         if cwd is not None:
             body["cwd"] = cwd
+        if pty:
+            body["pty"] = True
+        if cols is not None:
+            body["cols"] = cols
+        if rows is not None:
+            body["rows"] = rows
         return Process(self._json("POST", "/v1/sandboxes/%s/processes" % _q(id), body))
 
     def list_processes(self, id: str) -> List[Dict[str, Any]]:
@@ -1000,6 +1316,100 @@ class Client:
         self._request("POST", "/v1/sandboxes/%s/processes/%s/kill" % (_q(id), _q(pid)),
                       json.dumps({"signal": signal}).encode(), "application/json")
 
+    def resize_process(self, id: str, pid: str, cols: int, rows: int) -> None:
+        """Sets the terminal size of a process started with pty=True."""
+        self._request("POST", "/v1/sandboxes/%s/processes/%s/resize" % (_q(id), _q(pid)),
+                      json.dumps({"cols": cols, "rows": rows}).encode(), "application/json")
+
+    def attach_process(self, id: str, pid: str, offset: int = 0) -> Terminal:
+        """Opens a terminal on a process started with pty=True: one WebSocket that
+        carries keystrokes in and output out, without a request per keystroke.
+        Output starts at byte offset (0: from the start of the ring). The HTTP
+        calls (process_output, write_stdin, resize_process) keep working alongside.
+
+            with sbx.attach_process(p.pid) as term:
+                term.resize(120, 40)
+                term.write("ls\\n")
+                for chunk in term:  # until exit; TerminalClosedError if cut off first
+                    sys.stdout.buffer.write(chunk)
+            print(term.exit_code)
+        """
+        attempt = 0
+        while True:
+            try:
+                return self._attach_once(id, pid, offset)
+            except SandrouterError as e:
+                # 503 (nothing was done) and the edge's throttle are safe to repeat, as in _request.
+                if e.status in (503, 429) and getattr(e, "_retryable", False) and attempt < self._retries:
+                    _sleep(_retry_after(None if e.retry_after is None else str(e.retry_after), attempt))
+                    attempt += 1
+                    continue
+                raise
+
+    def _attach_once(self, id: str, pid: str, offset: int) -> Terminal:
+        u = urllib.parse.urlsplit(self._base)
+        host, tls = u.hostname or "", u.scheme == "https"
+        port = u.port or (443 if tls else 80)
+        timeout = self._timeout
+        proxy = urllib.request.getproxies().get(u.scheme)
+        conn: http.client.HTTPConnection
+        if proxy and not urllib.request.proxy_bypass(host):
+            pu = urllib.parse.urlsplit(proxy if "://" in proxy else "http://" + proxy)
+            if tls:
+                conn = http.client.HTTPSConnection(pu.hostname or "", pu.port or 80, timeout=timeout, context=self._ssl or ssl.create_default_context())
+            else:
+                conn = http.client.HTTPConnection(pu.hostname or "", pu.port or 80, timeout=timeout)
+            hdrs: Dict[str, str] = {}
+            if pu.username is not None:  # http://user:pass@proxy:3128, as urllib's ProxyHandler sends it
+                cred = "%s:%s" % (urllib.parse.unquote(pu.username), urllib.parse.unquote(pu.password or ""))
+                hdrs["Proxy-Authorization"] = "Basic " + base64.b64encode(cred.encode()).decode()
+            conn.set_tunnel(host, port, headers=hdrs)
+        elif tls:
+            conn = http.client.HTTPSConnection(host, port, timeout=timeout, context=self._ssl or ssl.create_default_context())
+        else:
+            conn = http.client.HTTPConnection(host, port, timeout=timeout)
+        key = base64.b64encode(os.urandom(16)).decode()
+        path = (u.path.rstrip("/") + "/v1/sandboxes/%s/processes/%s/stream?offset=%d" % (_q(id), _q(pid), offset))
+        try:
+            conn.request("GET", path, headers={
+                "User-Agent": "sandrouter-python/0.1.2", "Authorization": "Bearer " + self._key,
+                "Connection": "Upgrade", "Upgrade": "websocket",
+                "Sec-WebSocket-Version": "13", "Sec-WebSocket-Key": key})
+        except BaseException:
+            conn.close()
+            raise
+        # Take the socket from the connection (TLS and any proxy tunnel are set
+        # up) and read the response ourselves, so keep-alive rules never close it.
+        sock, conn.sock = conn.sock, None
+        try:
+            resp = http.client.HTTPResponse(sock, method="GET")
+            resp.begin()
+            if resp.status != 101:
+                raw = resp.read()
+                msg = resp.reason or ""
+                try:
+                    msg = json.loads(raw).get("error") or msg
+                except (ValueError, AttributeError):
+                    pass
+                err = _api_error(resp.status, str(msg), resp.getheader("Retry-After"))
+                cast(Any, err)._retryable = resp.status == 503 or _edge_throttled(resp.status, raw)
+                raise err
+            want = base64.b64encode(hashlib.sha1((key + _WS_GUID).encode()).digest()).decode()
+            if resp.getheader("Sec-WebSocket-Accept") != want:
+                raise SandrouterError(0, "process stream: bad WebSocket handshake")
+        except BaseException:
+            sock.close()
+            raise
+        # The response's buffered reader may already hold the first frames: read from it.
+        rfile = resp.fp
+        cast(Any, resp).fp = None  # resp must not close the reader on GC
+        sock.settimeout(None)  # a quiet terminal is not an error; pings keep it alive
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+        return Terminal(sock, rfile, offset)
+
     def port_request(self, id: str, port: int, path: str = "/", method: str = "GET",
                      data: Optional[Union[str, bytes]] = None,
                      headers: Optional[Dict[str, str]] = None) -> Tuple[int, Dict[str, str], bytes]:
@@ -1017,7 +1427,7 @@ class Client:
                                          data=data, method=method, headers=h)
             req.add_unredirected_header("Authorization", "Bearer " + self._key)
             try:
-                with _opener.open(req, timeout=self._timeout) as resp:
+                with self._opener.open(req, timeout=self._timeout) as resp:
                     return resp.status, dict(resp.headers.items()), resp.read()
             except urllib.error.HTTPError as e:
                 status, hdrs, raw = e.code, dict(e.headers.items()), e.read()
@@ -1143,10 +1553,10 @@ class Client:
         out = self._json("POST", "/v1/apps", body)
         return App(Sandbox(self, out["sandbox"]), out)
 
-    def open_preview(self, id: str, port: int) -> Dict[str, Any]:
+    def open_preview(self, id: str, port: int) -> "Preview":
         """A public HTTPS URL for `port` (any account; 1 GiB/day per sandbox free, 20 GiB paid): {"url", "port", "expiresAt"}.
         Share it like a password."""
-        return self._json("POST", "/v1/sandboxes/%s/previews" % _q(id), {"port": port})
+        return Preview(self._json("POST", "/v1/sandboxes/%s/previews" % _q(id), {"port": port}))
 
     def close_previews(self, id: str) -> None:
         """Revokes every preview URL of the sandbox."""
@@ -1258,24 +1668,50 @@ class Client:
         """Sets the sandbox to expire ttl_sec from now (Sandrouter sandboxes; free credit: at most 1 h from creation)."""
         return self._json("PATCH", "/v1/sandboxes/" + _q(id), {"ttlSec": ttl_sec})
 
-    def pause(self, id: str) -> Dict[str, Any]:
+    def sandbox_events(self, id: str, before: Optional[Sequence[int]] = None) -> Iterator[Dict[str, Any]]:
+        """Yields a sandbox's lifetime events (GET /v1/sandboxes/{id}/events,
+        server-sent events), so you hear before it expires. Each is a dict with
+        "type" and the event's fields: "sandbox" {id, expiresAt} first, "ttl"
+        {id, expiresAt} when the expiry moves, "expiring" {id, expiresAt,
+        secondsLeft} once per lead time, then "expired" {id, expiresAt} or
+        "deleted" {id, reason}, and the iterator ends. before lists the lead
+        times in seconds (up to 5, each 1 to 86400; default 300 and 60).
+
+        The server ends a stream every 14 minutes ("reconnect"); the next one is
+        opened at once, and a stream that drops is reopened too (up to 3 times in
+        a row without news, then it raises). A new stream's "sandbox" event is not
+        yielded again (it comes as "ttl" if the expiry moved meanwhile), and an
+        "expiring" for a lead time already yielded for the same expiresAt (the one
+        a new stream repeats) is skipped. HTTP errors raise at the call."""
+        return _sandbox_events(self._sandbox_events_open(id, before), before,
+                               lambda: self._sandbox_events_open(id, before))
+
+    def _sandbox_events_open(self, id: str, before: Optional[Sequence[int]] = None) -> Any:
+        q = "?before=" + ",".join(str(int(l)) for l in before) if before else ""
+        return self._open("GET", "/v1/sandboxes/%s/events%s" % (_q(id), q))
+
+    def pause(self, id: str, wait: bool = False) -> Dict[str, Any]:
         """Snapshots a pausable sandbox's memory and processes and stops it (create(pausable=True)).
-        Returns at once with state "pausing"; wait_state(id, "paused") waits for the end.
+        Returns at once with state "pausing"; wait_state(id, "paused") waits for the end, or pass
+        wait=True to have the server answer once it is paused (no polling; Quicksand provider).
         Pausing a pausing or paused sandbox is a no-op. 400 if the sandbox is not pausable or
         the server has pause disabled, 409 (ConflictError) if it is not ready, 501 on providers
         without pause."""
-        return self._json("POST", "/v1/sandboxes/%s/pause" % _q(id))
+        return self._json("POST", "/v1/sandboxes/%s/pause%s" % (_q(id), "?wait=1" if wait else ""))
 
-    def resume(self, id: str) -> Dict[str, Any]:
+    def resume(self, id: str, wait: bool = False) -> Dict[str, Any]:
         """Restores a paused sandbox with its memory and processes. Returns at once with state
-        "resuming"; wait_state(id, "ready") waits for the end. On a sandbox that is already
+        "resuming"; wait_state(id, "ready") waits for the end, or pass wait=True to have the server
+        answer once it is ready (no polling, so no backoff delay; Quicksand provider). On a sandbox that is already
         resuming or ready it returns the sandbox unchanged; 409 (ConflictError) in any other
         state that is not paused. If the snapshot can't be restored the sandbox ends "failed"
         with a message starting "resume_cold"."""
-        return self._json("POST", "/v1/sandboxes/%s/resume" % _q(id))
+        return self._json("POST", "/v1/sandboxes/%s/resume%s" % (_q(id), "?wait=1" if wait else ""))
 
     def wait_state(self, id: str, state: str, timeout_sec: float = 300) -> Dict[str, Any]:
-        """Polls the sandbox (backoff 0.25 s up to 2 s) until its state is state, and returns it.
+        """Polls the sandbox until its state is state, and returns it: every 50 ms for the first
+        2 s (a resume or pause usually settles in under a second), then backing off from 0.25 s
+        up to 2 s.
         Raises SandboxNotReadyError if the sandbox becomes "failed" (unless state is "failed"),
         PauseFailedError if state is "paused" and the sandbox is back at "ready" (its checkpoint
         failed; it is still running), and TimeoutError after timeout_sec."""
@@ -1297,6 +1733,11 @@ class Client:
             left = deadline - time.monotonic()
             if left <= 0:
                 raise TimeoutError("sandbox %s is %s, not %s, after %gs" % (id, got, state, timeout_sec))
+            if time.monotonic() - start < _WAIT_FAST_SEC:
+                # Fast phase: a 0.25 s backoff saw w02 resumes ~450 ms after the
+                # sandbox was ready (bench-4, round e, 12-26).
+                _sleep(min(_WAIT_FAST_POLL, left))
+                continue
             _sleep(min(poll, left))  # cancel-aware: an aio cancel stops this poll loop
             poll = min(poll * 2, 2.0)
 
@@ -1329,7 +1770,7 @@ class Client:
         if isinstance(data, str):
             data = data.encode("utf-8")
         _check_size(data, MAX_FILE_BYTES, "file too large: at most 1024 MiB per file")
-        self._request("PUT", _files(id, path), data, "application/octet-stream")
+        self._request("PUT", _files(id, path), data, "application/octet-stream", idempotent=True)
 
     # large files: the API takes at most 1 GiB per file request, so bigger files
     # go up and down in parts, joined or cut inside the sandbox.
@@ -1415,7 +1856,8 @@ class Client:
         offset writes) or a router that ignored offset (it replaced the file)."""
         _check_size(data, MAX_FILE_BYTES, "file too large: at most 1024 MiB per file")
         try:
-            raw = self._request("PUT", _files(id, path) + "&offset=%d" % offset, data, "application/octet-stream")
+            raw = self._request("PUT", _files(id, path) + "&offset=%d" % offset, data, "application/octet-stream",
+                                idempotent=True)
         except UnsupportedError:
             return False
         try:
@@ -1589,18 +2031,21 @@ class Client:
         return json.loads(raw) if raw else None
 
     def _request(self, method: str, path: str, data: Optional[bytes] = None, ctype: Optional[str] = None,
-                 extra: Optional[Dict[str, str]] = None, timeout: Optional[float] = None) -> bytes:
-        """timeout (seconds per socket operation) overrides the client's for this call."""
+                 extra: Optional[Dict[str, str]] = None, timeout: Optional[float] = None,
+                 idempotent: bool = False) -> bytes:
+        """timeout (seconds per socket operation) overrides the client's for this call.
+        idempotent: the call may be sent again (a file PUT writes the same bytes to
+        the same place), so a dropped connection or a 502 is retried as for a GET."""
         if self._pool is None:
-            with self._open(method, path, data, ctype, extra, timeout) as resp:
+            with self._open(method, path, data, ctype, extra, timeout, idempotent) as resp:
                 return resp.read()
-        headers = {"User-Agent": "sandrouter-python/0.1.1", "Authorization": "Bearer " + self._key}
+        headers = {"User-Agent": "sandrouter-python/0.1.2", "Authorization": "Bearer " + self._key}
         headers.update(extra or {})
         if ctype:
             headers["Content-Type"] = ctype
-        # Safe to repeat after a dropped connection: reads, and creates with a key.
-        # Anything else (e.g. exec) is never sent twice.
-        retry_network = method == "GET" or "Idempotency-Key" in headers
+        # Safe to repeat after a dropped connection: reads, creates with a key, and
+        # file writes (idempotent). Anything else (e.g. exec) is never sent twice.
+        retry_network = method == "GET" or "Idempotency-Key" in headers or idempotent
         attempt = 0
         while True:
             try:
@@ -1613,7 +2058,8 @@ class Client:
                 raise
             if 200 <= status < 300:
                 return raw
-            if (status == 503 or _edge_throttled(status, raw)) and attempt < self._retries:
+            if (status == 503 or _edge_throttled(status, raw) or (idempotent and status == 502)) \
+                    and attempt < self._retries:
                 _sleep(_retry_after(rh.get("Retry-After"), attempt))
                 attempt += 1
                 continue
@@ -1625,12 +2071,13 @@ class Client:
             raise _api_error(status, str(msg), rh.get("Retry-After"))
 
     def _open(self, method: str, path: str, data: Optional[bytes] = None, ctype: Optional[str] = None,
-              extra: Optional[Dict[str, str]] = None, timeout: Optional[float] = None) -> Any:
+              extra: Optional[Dict[str, str]] = None, timeout: Optional[float] = None,
+              idempotent: bool = False) -> Any:
         """The live response (caller closes it); same retries and errors as _request."""
-        headers = {"User-Agent": "sandrouter-python/0.1.1"}
+        headers = {"User-Agent": "sandrouter-python/0.1.2"}
         headers.update(extra or {})
-        # Safe to repeat after a dropped connection: reads, and creates with a key.
-        retry_network = method == "GET" or "Idempotency-Key" in headers
+        # Safe to repeat after a dropped connection: reads, creates with a key, file writes.
+        retry_network = method == "GET" or "Idempotency-Key" in headers or idempotent
         if ctype:
             headers["Content-Type"] = ctype
         attempt = 0
@@ -1639,10 +2086,11 @@ class Client:
             # Unredirected: never copied to a redirect target (and redirects are refused).
             req.add_unredirected_header("Authorization", "Bearer " + self._key)
             try:
-                return _opener.open(req, timeout=self._timeout if timeout is None else timeout)
+                return self._opener.open(req, timeout=self._timeout if timeout is None else timeout)
             except urllib.error.HTTPError as e:  # before URLError: HTTPError is a URLError
                 raw = e.read()
-                if (e.code == 503 or _edge_throttled(e.code, raw)) and attempt < self._retries:
+                if (e.code == 503 or _edge_throttled(e.code, raw) or (idempotent and e.code == 502)) \
+                        and attempt < self._retries:
                     _sleep(_retry_after(e.headers.get("Retry-After"), attempt))
                     attempt += 1
                     continue
@@ -1800,12 +2248,14 @@ class Kernel:
         u = urllib.parse.urlsplit(c._base)
         path = "%s/v1/sandboxes/%s/processes/%s/stdin" % (u.path, _q(self._sbx.id), _q(self.pid))
         headers = {"Authorization": "Bearer " + c._key, "Content-Type": "application/octet-stream",
-                   "User-Agent": "sandrouter-python/0.1.1"}
+                   "User-Agent": "sandrouter-python/0.1.2"}
         for attempt in range(3):
             try:
                 if self._conn is None:
-                    cls = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
-                    self._conn = cls(u.netloc, timeout=c._timeout)
+                    if u.scheme == "https":
+                        self._conn = http.client.HTTPSConnection(u.netloc, timeout=c._timeout, context=c._ssl)
+                    else:
+                        self._conn = http.client.HTTPConnection(u.netloc, timeout=c._timeout)
                 self._conn.request("POST", path, body=data, headers=headers)
                 resp = self._conn.getresponse()
                 raw = resp.read()
@@ -1947,6 +2397,13 @@ class Sandbox:
     def kill(self, pid: str, signal: str = "TERM") -> None:
         self._c.kill(self.id, pid, signal)
 
+    def resize_process(self, pid: str, cols: int, rows: int) -> None:
+        self._c.resize_process(self.id, pid, cols, rows)
+
+    def attach_process(self, pid: str, offset: int = 0) -> Terminal:
+        """A terminal (WebSocket) on a process started with pty=True; see Client.attach_process."""
+        return self._c.attach_process(self.id, pid, offset)
+
     def kernel(self, python: str = "python3", env: Optional[Dict[str, str]] = None,
                cwd: Optional[str] = None) -> Kernel:
         """Starts a warm Python interpreter: k.run(code) keeps imports and variables between calls."""
@@ -1974,7 +2431,7 @@ class Sandbox:
     def restore_volume(self, name: str) -> None:
         self._c.restore_volume(self.id, name)
 
-    def open_preview(self, port: int) -> Dict[str, Any]:
+    def open_preview(self, port: int) -> "Preview":
         return self._c.open_preview(self.id, port)
 
     def close_previews(self) -> None:
@@ -1983,13 +2440,25 @@ class Sandbox:
     def set_ttl(self, ttl_sec: int) -> Dict[str, Any]:
         return self._c.set_ttl(self.id, ttl_sec)
 
-    def pause(self) -> Dict[str, Any]:
-        """See Client.pause."""
-        return self._c.pause(self.id)
+    def sandbox_events(self, before: Optional[Sequence[int]] = None) -> Iterator[Dict[str, Any]]:
+        """See Client.sandbox_events."""
+        return self._c.sandbox_events(self.id, before)
 
-    def resume(self) -> Dict[str, Any]:
+    def on_expiring(self, lead: int, fn: Callable[[Dict[str, Any]], Any]) -> None:
+        """Calls fn(event) once this sandbox has lead seconds or less left (again if
+        the expiry moves and comes that close again); returns when the sandbox
+        expires or is deleted. A convenience over sandbox_events."""
+        for ev in self.sandbox_events([lead]):
+            if ev["type"] == "expiring":
+                fn(ev)
+
+    def pause(self, wait: bool = False) -> Dict[str, Any]:
+        """See Client.pause."""
+        return self._c.pause(self.id, wait=wait)
+
+    def resume(self, wait: bool = False) -> Dict[str, Any]:
         """See Client.resume."""
-        return self._c.resume(self.id)
+        return self._c.resume(self.id, wait=wait)
 
     def wait_state(self, state: str, timeout_sec: float = 300) -> Dict[str, Any]:
         """See Client.wait_state."""
@@ -2127,6 +2596,30 @@ class ForkManyResult:
 
     def __repr__(self) -> str:
         return "ForkManyResult(sandboxes=%r, failed=%d)" % ([s.id for s in self.sandboxes], self.failed)
+
+    # Iterating gives the ready copies, so `for c in sbx.fork_many(n)` works like
+    # a list (as harnesses written for other SDKs expect, e.g. Sycamore w03).
+    def __iter__(self) -> Iterator["Sandbox"]:
+        return iter(self.sandboxes)
+
+    def __len__(self) -> int:
+        return len(self.sandboxes)
+
+    def __getitem__(self, i: int) -> "Sandbox":
+        return self.sandboxes[i]
+
+
+class Preview(Dict[str, Any]):
+    """open_preview's answer: the JSON dict {"url", "port", "expiresAt", ...},
+    also readable as attributes (preview.url), as harnesses written for other
+    SDKs expect (e.g. Sycamore w05)."""
+
+    def __getattr__(self, name: str) -> Any:
+        key = {"expires_at": "expiresAt"}.get(name, name)
+        try:
+            return self[key]
+        except KeyError:
+            raise AttributeError(name) from None
 
 
 def _fork_body(ttl_sec: Optional[int], path: Optional[str]) -> Dict[str, Any]:

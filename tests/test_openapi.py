@@ -37,6 +37,8 @@ SPEC = os.path.join(os.path.dirname(os.path.abspath(__file__)), *[".."] * 4,
 
 # "METHOD /path field.path" -> why the Python SDK does not send it.
 PY_GAPS: Dict[str, str] = {
+    "POST /v1/sandboxes network.rules": "opt-in, off (400) until the egress rules flag is on; SDK support comes with that flip",
+    "POST /v1/sandboxes network.streams": "opt-in, off (400) until the egress streams flag is on; SDK support comes with that flip",
 }
 
 # Operations the SDK does not call, with the reason. Stale entries fail.
@@ -44,6 +46,7 @@ UNCALLED: Dict[str, str] = {
     "POST /v1/try": "the website's key-less demo; the SDK uses /v1/run",
     "OPTIONS /v1/try": "CORS preflight",
     "POST /mcp": "for MCP clients",
+    "GET /v1/sandboxes/{id}/processes/{pid}/stream": "terminal WebSocket (attach_process): an upgrade, not HTTP this recorder checks; tested in test_client",
 }
 
 
@@ -198,7 +201,8 @@ class Recorder:
         self.pending: List[Tuple[Tuple[str, str], bytes]] = []
 
     def request(self, method: str, path: str, data: Optional[bytes] = None, ctype: Optional[str] = None,
-                extra: Optional[Dict[str, str]] = None, timeout: Optional[float] = None) -> bytes:
+                extra: Optional[Dict[str, str]] = None, timeout: Optional[float] = None,
+                idempotent: bool = False) -> bytes:
         key = self.record(method, path, data, ctype)
         if key is None:
             return b""
@@ -273,8 +277,18 @@ NO_API_CALL: Dict[str, str] = {
     "upload_file": "composes exec + write_file (both checked here); tested in test_large_files",
     "download_file": "composes exec + read_file (both checked here); tested in test_large_files",
     "wait_state": "polls get (checked here); tested in test_client",
+    "attach_process": "a WebSocket upgrade, not a request the spec recorder can check; tested in test_client",
     "wait_hosted_app": "polls get_hosted_app (checked here); tested in test_client",
 }
+
+
+def drain_events(it: Any) -> None:
+    """Reads sandbox_events to its end. The fake's streams are empty, so it
+    reopens a few times and then gives up with ConnectionError."""
+    try:
+        list(it)
+    except ConnectionError:
+        pass
 
 
 def calls_for(c: Client) -> List[Tuple[str, Any]]:
@@ -315,8 +329,11 @@ def calls_for(c: Client) -> List[Tuple[str, Any]]:
         ("list_processes", lambda: c.list_processes(sid)),
         ("get_process", lambda: c.get_process(sid, pid)),
         ("process_output", lambda: list(c.process_output(sid, pid, offset=3, follow=True))),
+        ("sandbox_events", lambda: drain_events(c.sandbox_events(sid, before=[600, 60]))),
         ("write_stdin", lambda: c.write_stdin(sid, pid, "x", eof=True)),
         ("kill", lambda: c.kill(sid, pid, signal="KILL")),
+        ("start_process", lambda: c.start_process(sid, ["bash"], pty=True, cols=100, rows=30)),
+        ("resize_process", lambda: c.resize_process(sid, pid, 120, 40)),
         ("fork", lambda: c.fork(sid, ttl_sec=60, idempotency_key="k", path="/home/user/repo")),
         ("fork_many", lambda: c.fork_many(sid, 3, ttl_sec=60, path="/home/user/repo", wait_sec=120)),
         ("save_volume", lambda: c.save_volume(sid, "v")),
